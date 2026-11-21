@@ -44,20 +44,6 @@ def register_shape(conv: GadDSSToCSVConverter, name: str) -> None:
         conv._schedule_columns[f"{name}.q"] = q_values
 
 
-def _rated_to_base_ratio(
-    conv: GadDSSToCSVConverter, bus: str, rated_kv: float, is_delta: bool
-) -> float:
-    """Bus voltage base / the load's rated voltage (line-to-line if multiphase or delta).
-
-    The active element must be the load. Secondary (triplex) buses are 1.0.
-    """
-    if bus in conv.secondary_buses:
-        return 1.0
-    line_to_line = is_delta or conv.dss.CktElement.NumPhases() > 1
-    rated_ln = rated_kv * 1000 / (3**0.5 if line_to_line else 1)
-    return float(conv._nominal_voltage_bases[bus]) / rated_ln
-
-
 def _delta_to_wye(nodes: list[int], n_elements: int, s_total: complex) -> dict[str, complex]:
     """Line-to-neutral power per phase of line-to-line load elements (balanced voltage).
 
@@ -116,7 +102,7 @@ def extract_load(conv: GadDSSToCSVConverter) -> pd.DataFrame:
         is_delta = dss.Loads.IsDelta()
 
         cvr_p, cvr_q = conv._load_cvr()
-        ratio = _rated_to_base_ratio(conv, bus, dss.Loads.kV(), is_delta)
+        ratio = conv._rated_to_base_ratio(bus, dss.Loads.kV(), is_delta)
         s_total = complex(
             dss.Loads.kW() * ratio**cvr_p, dss.Loads.kvar() * ratio**cvr_q
         )

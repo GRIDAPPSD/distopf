@@ -21,6 +21,9 @@ class LindistModelProtocol(Protocol):
     reg_device_set: pyo.Set  # Regulator device names
     reg_phase_set: pyo.Set  # Regulated branch phases (fb, tb, ph)
     bat_set: pyo.Set
+    load_device_set: pyo.Set  # Load device names
+    load_device_phase_set: pyo.Set  # (load device, phase)
+    tap_set: pyo.RangeSet  # Tap indices 0..num_taps (control_regulators only)
 
     # ==================== PARAMETERS ====================
     # Model configuration parameters
@@ -64,6 +67,7 @@ class LindistModelProtocol(Protocol):
 
     # Regulator parameters
     reg_ratio: pyo.Param  # Fixed turn ratio per regulator device
+    tap_ratio: pyo.Param  # [device, tap] ratio of each tap (control_regulators only)
 
     # Voltage parameters
     v_swing: pyo.Param  # Swing bus voltage magnitude squared
@@ -140,6 +144,11 @@ class LindistModelProtocol(Protocol):
     bat_bus_by_device: Dict[str, int]
     bat_devices_by_bus_phase: Dict[Tuple[int, str], List[str]]
     bat_phases_by_device: Dict[str, List[str]]
+    load_bus_by_device: Dict[str, int]
+    load_devices_by_bus_phase: Dict[Tuple[int, str], List[str]]
+    reg_branch_by_device: Dict[str, Tuple[int, int]]
+    reg_device_by_phase: Dict[Tuple[int, int, str], str]
+    reg_max_tap_change: Dict[str, int]
 
     # ==================== PYOMO UTILITIES ====================
     dual: pyo.Suffix  # Dual variable suffix for sensitivity analysis
