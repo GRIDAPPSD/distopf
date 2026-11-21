@@ -42,9 +42,11 @@ def legacy_case(name: str, **kwargs) -> distopf.Case:
 
 
 def fixed_devices(case: distopf.Case) -> distopf.Case:
-    """Every generator fixed and no batteries: a pure power flow."""
+    """Every generator fixed, no batteries and loose voltage limits: a power flow."""
     case.gen_data["control_variable"] = ""
     case.bat_data = case.bat_data.iloc[0:0]
+    case.bus_data["v_min"] = 0.5
+    case.bus_data["v_max"] = 1.5
     return case
 
 

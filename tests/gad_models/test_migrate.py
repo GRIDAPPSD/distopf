@@ -167,7 +167,15 @@ def test_blank_generator_shape_stays_blank_without_pv_schedule():
 
 def test_named_generator_shape_is_kept():
     case = ieee13_with_gens(gen_row(gen_shape="sun"))
+    case.schedules = pd.DataFrame({"time": [0], "sun": [0.5]})
     assert to_gad_case(case).gen_data["gen_shape"].iloc[0] == "sun"
+
+
+def test_generator_shape_is_dropped_without_schedules():
+    """Legacy models ignore gen_shape when the case has no schedule rows."""
+    case = ieee13_with_gens(gen_row(gen_shape="sun"))
+    assert case.schedules.empty
+    assert to_gad_case(case).gen_data["gen_shape"].iloc[0] == ""
 
 
 def test_duplicate_generator_names_raise():
