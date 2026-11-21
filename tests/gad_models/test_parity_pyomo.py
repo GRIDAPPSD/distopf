@@ -1,6 +1,9 @@
 """Parity of gad_models with pyomo_models on bundled cases (via ``to_gad_case``).
 
-* Fixed devices (power flow): voltages and flows match to ~1e-5.
+* Fixed devices (power flow): voltages and flows match to ~1e-5. BranchFlow
+  is nonconvex, so the GAD model starts at the pyomo solution (see
+  ``solve_both``) and must stay there; IEEE 13 BranchFlow does not converge in either model,
+  so the fixture is only built with it.
 * Q control: GAD generators are ganged (one Q per device), so the GAD loss is
   at least the pyomo loss, and equal when pyomo's generators are ``balanced``.
 * Switched capacitors and regulator taps: GAD devices switch all phases
@@ -12,9 +15,12 @@
 
 from __future__ import annotations
 
+from math import sqrt
+
 import pandas as pd
 import pyomo.environ as pyo
 import pytest
+from pyomo.util.calc_var_value import calculate_variable_from_constraint
 
 import distopf
 from distopf import pyomo_models
@@ -28,6 +34,10 @@ needs_highs = pytest.mark.skipif(not HAS_HIGHS, reason="appsi_highs not availabl
 
 TOL = 1e-5
 PHASES = ["a", "b", "c", "s1", "s2"]
+LOSS = {
+    "lindist": gad_models.loss_objective_rule,
+    "branchflow": gad_models.common.objectives.loss_objective_auto_rule,
+}
 FORMULATIONS = {
     "lindist": (pyomo_models.create_lindist_model, gad_models.create_lindist_model),
     "branchflow": (
@@ -50,18 +60,78 @@ def fixed_devices(case: distopf.Case) -> distopf.Case:
     return case
 
 
-def solve_both(case, formulation, objective, solver="ipopt", **options):
-    """(pyomo result, gad result) of the same case, formulation and objective."""
+NETWORK_VARIABLES = ("v2", "p_flow", "q_flow", "l_flow", "v2_reg")
+# GAD device variables and the equality constraint that fixes them (same index).
+DEFINED_BY = (
+    ("p_gen", "gen_constant_p"),
+    ("q_gen", "gen_constant_q"),
+    ("p_pv", "pv_constant_p"),
+    ("q_pv", "pv_constant_q"),
+    ("p_load", "cvr_p_load"),
+    ("q_load", "cvr_q_load"),
+    ("q_cap", "capacitor_injection"),
+)
+
+
+def start_network(target, source) -> None:
+    """Start ``target``'s network variables at ``source``'s values."""
+    for name in NETWORK_VARIABLES:
+        if not (hasattr(target, name) and hasattr(source, name)):
+            continue
+        values = getattr(source, name)
+        for index, var in getattr(target, name).items():
+            if index in values:
+                var.value = values[index].value
+
+
+def start_currents(model) -> None:
+    """Squared currents ``l_flow`` consistent with the flows and voltages."""
+
+    def squared(fb, tb, phase, t):
+        p = model.p_flow[fb, tb, phase, t].value or 0.0
+        q = model.q_flow[fb, tb, phase, t].value or 0.0
+        v2 = model.v2[fb, phase, t].value if (fb, phase, t) in model.v2 else 1.0
+        return (p * p + q * q) / (v2 or 1.0)
+
+    for (fb, tb, pair, t), var in model.l_flow.items():
+        first, second = pair[: len(pair) // 2], pair[len(pair) // 2 :]
+        var.value = sqrt(squared(fb, tb, first, t) * squared(fb, tb, second, t))
+
+
+def start_fixed_devices(model) -> None:
+    """Set each fixed device variable from the equality constraint that defines it."""
+    for variable, constraint in DEFINED_BY:
+        if not hasattr(model, constraint):
+            continue
+        for index, con in getattr(model, constraint).items():
+            calculate_variable_from_constraint(getattr(model, variable)[index], con)
+
+
+def solve_both(case, formulation, objective, solver="ipopt", gad_case=None, **options):
+    """(pyomo result, gad result) of the same case, formulation and objective.
+
+    BranchFlow is nonconvex (``l_ab^2 = l_aa * l_bb`` leaves the sign of the
+    off-diagonal currents free) and ipopt does not converge on ieee123_30der
+    from its default start, so pyomo's BranchFlow starts at its LinDist
+    solution and the GAD BranchFlow at pyomo's solution: GAD must stay there.
+    """
     pyomo_factory, gad_factory = FORMULATIONS[formulation]
-    gad_case = to_gad_case(case)
+    gad_case = to_gad_case(case) if gad_case is None else gad_case
     pyomo_model = pyomo_factory(case, **options)
     pyomo_models.set_objective(pyomo_model, objective)
+    if formulation == "branchflow":
+        lindist = pyomo_models.create_lindist_model(case, **options)
+        pyomo_models.set_objective(lindist, LOSS["lindist"])
+        pyomo_models.solve(lindist, solver, duals=False)
+        start_network(pyomo_model, lindist)
+        start_currents(pyomo_model)
+    pyomo_result = pyomo_models.solve(pyomo_model, solver, duals=False)
     gad_model = gad_factory(gad_case, **options)
     gad_models.set_objective(gad_model, objective)
-    return (
-        pyomo_models.solve(pyomo_model, solver, duals=False),
-        gad_models.solve(gad_model, solver, duals=False),
-    )
+    if formulation == "branchflow":
+        start_network(gad_model, pyomo_model)
+        start_fixed_devices(gad_model)
+    return pyomo_result, gad_models.solve(gad_model, solver, duals=False)
 
 
 def max_difference(left: pd.DataFrame, right: pd.DataFrame, keys: list[str]) -> float:
@@ -94,9 +164,7 @@ def assert_same_power_flow(pyomo_result, gad_result) -> None:
 @pytest.mark.parametrize("name", ["ieee123_30der", "triplex_pv"])
 def test_power_flow_matches_pyomo(name, formulation):
     case = fixed_devices(legacy_case(name))
-    pyomo_result, gad_result = solve_both(
-        case, formulation, gad_models.none_rule
-    )
+    pyomo_result, gad_result = solve_both(case, formulation, LOSS[formulation])
     assert_same_power_flow(pyomo_result, gad_result)
 
 
@@ -113,38 +181,23 @@ def q_control_case() -> distopf.Case:
 
 
 @needs_ipopt
-@pytest.mark.parametrize(
-    "formulation, objective",
-    [
-        ("lindist", gad_models.loss_objective_rule),
-        ("branchflow", gad_models.common.objectives.loss_objective_auto_rule),
-    ],
-)
-def test_q_control_ganged_is_at_least_pyomo(formulation, objective):
-    pyomo_result, gad_result = solve_both(q_control_case(), formulation, objective)
+def test_q_control_ganged_is_at_least_pyomo():
+    """LinDist only: its loss QP is convex, so both optima are global. (The
+    nonconvex BranchFlow can reach different local optima.)"""
+    pyomo_result, gad_result = solve_both(q_control_case(), "lindist", LOSS["lindist"])
     assert gad_result.objective_value >= pyomo_result.objective_value - TOL
 
 
 @needs_ipopt
-@pytest.mark.parametrize(
-    "formulation, objective",
-    [
-        ("lindist", gad_models.loss_objective_rule),
-        ("branchflow", gad_models.common.objectives.loss_objective_auto_rule),
-    ],
-)
-def test_q_control_matches_pyomo_balanced_generators(formulation, objective):
+@pytest.mark.parametrize("formulation", ["lindist", "branchflow"])
+def test_q_control_matches_pyomo_balanced_generators(formulation):
     case = q_control_case()
-    pyomo_factory, gad_factory = FORMULATIONS[formulation]
     gad_case = to_gad_case(case)  # every generator is equal per phase -> ganged
     assert (gad_case.gen_data.phases == "abc").all()
     case.gen_data["balanced"] = True
-    pyomo_model = pyomo_factory(case)
-    pyomo_models.set_objective(pyomo_model, objective)
-    gad_model = gad_factory(gad_case)
-    gad_models.set_objective(gad_model, objective)
-    pyomo_result = pyomo_models.solve(pyomo_model, "ipopt", duals=False)
-    gad_result = gad_models.solve(gad_model, "ipopt", duals=False)
+    pyomo_result, gad_result = solve_both(
+        case, formulation, LOSS[formulation], gad_case=gad_case
+    )
     assert gad_result.objective_value == pytest.approx(
         pyomo_result.objective_value, abs=TOL
     )
@@ -213,8 +266,14 @@ def migrated_ieee123() -> gad_models.common.case.GadCase:
 
 
 @needs_ipopt
-@pytest.mark.parametrize("formulation", ["lindist", "branchflow"])
-@pytest.mark.parametrize("source", ["fixture", "ieee123_30der"])
+@pytest.mark.parametrize(
+    "source, formulation",
+    [
+        ("fixture", "lindist"),
+        ("ieee123_30der", "lindist"),
+        ("ieee123_30der", "branchflow"),
+    ],
+)
 def test_end_to_end(request, source, formulation):
     gad_case = (
         request.getfixturevalue("gad_case") if source == "fixture" else migrated_ieee123()
@@ -229,3 +288,13 @@ def test_end_to_end(request, source, formulation):
     assert set(setpoints) <= {"gen_data", "pv_data", "bat_data", "cap_data", "reg_data"}
     for table, frame in setpoints.items():
         assert set(frame.index) == set(getattr(gad_case, table).device_name)
+
+
+def test_fixture_branchflow_builds_with_every_provider(gad_case):
+    """Built only: BranchFlow on the IEEE 13 network does not converge in
+    pyomo_models either (ipopt reaches its iteration limit), so the fixture is
+    not solved with it."""
+    model = gad_models.create_nl_branchflow_model(gad_case)
+    gad_models.set_objective(model, gad_models.common.objectives.loss_objective_i2r_rule)
+    for component in ("p_gen", "p_pv", "p_bat", "q_cap", "v2_reg", "p_load", "l_flow"):
+        assert len(getattr(model, component)) > 0
