@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import networkx as nx
 import numpy as np
@@ -16,6 +16,7 @@ from distopf.dss_importer.gad_devices.pv import extract_pv
 from distopf.dss_importer.gad_devices.regulator import extract_regulator
 from distopf.dss_importer.gad_devices.storage import extract_storage
 from distopf.gad_models.common.case import GadCase
+from distopf.utils.topology import require_radial
 
 if TYPE_CHECKING:
     from distopf.results import PowerFlowResult
@@ -95,6 +96,13 @@ def load_gad_dss_model(
     )
 
 
+def open_dss_lines(dss_engine, lines: Sequence[str]) -> None:
+    """Open the named OpenDSS lines (e.g. ``"Line.sw7"``) and re-solve the circuit."""
+    for line in lines:
+        dss_engine.Text.Command(f"Open {line}")
+    dss_engine.Solution.Solve()
+
+
 def build_graph(case) -> nx.Graph:
     """Build an undirected NetworkX graph from node/edge DataFrames.
 
@@ -144,6 +152,11 @@ class GadDSSToCSVConverter:
     shape
         Which OpenDSS shape property ("yearly", "daily" or "duty") the device
         extractors use for every device type.
+    open_lines
+        OpenDSS lines (e.g. ``"Line.sw7"``) to open before converting. The
+        converted network must be radial, so a model that defines its
+        normally-open tie switches as closed must open them here; otherwise
+        a ``ValueError`` names the branches that close the loops.
     """
 
     def __init__(
@@ -158,6 +171,7 @@ class GadDSSToCSVConverter:
         schedule_steps: int = 96,
         delta_to_wye: bool = False,
         shape: str = "yearly",
+        open_lines: Sequence[str] = (),
     ) -> None:
         if shape not in _SHAPES:
             raise ValueError(f"shape must be one of {sorted(_SHAPES)}, got {shape!r}")
@@ -166,6 +180,7 @@ class GadDSSToCSVConverter:
         self.dssfile = dssfile
         self.schedule_steps = schedule_steps
         self._shape_cache: dict[str, np.ndarray] = {}
+        self._shape_interval: Optional[float] = None  # set by the first shape read
         self.s_base = s_base
         self.v_min = v_min
         self.v_max = v_max
@@ -178,7 +193,10 @@ class GadDSSToCSVConverter:
         self.dss.Text.Command(f"Redirect {self.dssfile}")
         if delta_to_wye:
             self._convert_delta_to_wye()
+        if open_lines:
+            open_dss_lines(self.dss, open_lines)
         self._refresh()
+        require_radial(self.branch_data)
 
     def _convert_delta_to_wye(self) -> None:
         """Make 3-phase transformer windings wye with no neutral node, then re-solve."""
@@ -1395,7 +1413,7 @@ class GadDSSToCSVConverter:
                 values = np.repeat(values, self.schedule_steps)
             else:
                 interval = self.dss.LoadShape.SInterval()
-                first_interval = getattr(self, "_shape_interval", interval)
+                first_interval = self._shape_interval or interval
                 if interval != first_interval:
                     raise ValueError(
                         f"Loadshape {name!r} interval is {interval} s but other "

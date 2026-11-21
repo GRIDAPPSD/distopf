@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pyomo.environ as pyo  # type: ignore
 from types import SimpleNamespace
 from distopf.gad_models.common.case import GadCase
@@ -16,6 +18,7 @@ from distopf.gad_models.devices.transformer_shunt import TransformerShuntProvide
 from distopf.gad_models.common.registry import DeviceRegistry
 from distopf.gad_models.network.bfm import BFMProvider
 from distopf.gad_models.common.protocol import LindistModelProtocol
+from distopf.utils.topology import closed_branches
 
 
 # Options the providers read from the config; anything else is rejected.
@@ -48,6 +51,7 @@ def create_model(
 
     ``kwargs`` must be in ``BUILDER_OPTIONS`` or ``extra_options`` (options added
     by an extension's providers); unknown names raise ``TypeError``.
+    Branches with ``status == "OPEN"`` are left out of the network.
     """
     unknown = sorted(set(kwargs) - BUILDER_OPTIONS - set(extra_options))
     if unknown:
@@ -55,6 +59,8 @@ def create_model(
             f"Unknown model option(s) {unknown}. "
             f"Valid options: {sorted(BUILDER_OPTIONS | set(extra_options))}"
         )
+    # Open branches are out of service, as in the legacy Case.
+    case = replace(case, branch_data=closed_branches(case.branch_data))
     model = pyo.ConcreteModel()
     model.cap_mi_enabled = control_capacitors
     model.reg_mi_enabled = control_regulators

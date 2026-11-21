@@ -21,6 +21,8 @@ import pandas as pd
 
 from distopf.api import Case
 from distopf.dss_importer.dss_to_csv_converter import DSSToCSVConverter
+from distopf.dss_importer.gad_dss_to_csv_converter import open_dss_lines
+from distopf.utils.topology import require_radial
 
 PHASES = ("a", "b", "c", "s1", "s2")
 # OpenDSS reports de-energized nodes (open switches, missing phases) as ~0 V.
@@ -77,12 +79,11 @@ def conversion_error(
         raise ValueError(f"Unknown converter {converter!r}; use 'old' or 'gad'")
 
     conv = DSSToCSVConverter(dss_file, schedule_steps=t + 1)
-    for line in open_lines:
-        conv.dss.Text.Command(f"Open {line}")
     if open_lines:
+        open_dss_lines(conv.dss, open_lines)
         conv.update()  # rebuild the tables for the opened topology
     case = _case_from_converter(conv, t)
-    _require_radial(case)
+    require_radial(case.branch_data)  # FBS silently gives wrong answers on a mesh
     fbs = case.run_fbs()
     _solve_opendss_at_step(conv, t)
     ref_p, ref_q = _sending_end_flows(conv, case.branch_data)
@@ -109,16 +110,6 @@ def _case_from_converter(conv: DSSToCSVConverter, t: int) -> Case:
         start_step=t,
         n_steps=1,
     )
-
-
-def _require_radial(case: Case) -> None:
-    """FBS silently gives wrong answers on a mesh, so refuse one."""
-    n_branches, n_buses = len(case.branch_data), len(case.bus_data)
-    if n_branches != n_buses - 1:
-        raise ValueError(
-            f"Converted case is not a tree ({n_buses} buses, {n_branches} branches); "
-            "open the closed tie switches with open_lines"
-        )
 
 
 def _solve_opendss_at_step(conv: DSSToCSVConverter, t: int) -> None:
