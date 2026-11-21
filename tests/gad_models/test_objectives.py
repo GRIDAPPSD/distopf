@@ -74,7 +74,9 @@ def variable_names(expression) -> set[str]:
 @pytest.mark.parametrize("rule", RULES, ids=lambda rule: rule.__name__)
 def test_objective_solves(case, rule):
     model = build(case)
-    obj.set_objective(model, rule)
+    # Pyomo passes an index argument (None) to rules with extra parameters, so
+    # call the penalties (weight, rho, ...) with their defaults.
+    obj.set_objective(model, lambda m: rule(m))
     result = solve(model, "ipopt", duals=False)
     assert result.objective_value is not None
 

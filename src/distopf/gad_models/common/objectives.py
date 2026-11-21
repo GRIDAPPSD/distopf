@@ -6,6 +6,28 @@ from numpy import sqrt
 
 sqrt2 = sqrt(2)
 
+# Generators and PV share the injector components, keyed by these prefixes.
+INJECTOR_PREFIXES = ("gen", "pv")
+
+
+def injector_devices(model: LindistModelProtocol):
+    """(prefix, device) of every generator and PV system in the model."""
+    for prefix in INJECTOR_PREFIXES:
+        for device in getattr(model, f"{prefix}_device_set", ()):
+            yield prefix, device
+
+
+def _p(model, prefix: str):
+    return getattr(model, f"p_{prefix}")
+
+
+def _q(model, prefix: str):
+    return getattr(model, f"q_{prefix}")
+
+
+def _param(model, prefix: str, name: str):
+    return getattr(model, f"{prefix}_{name}")
+
 
 # ============ Primary Objective Functions =============================================
 # ======================================================================================
@@ -142,11 +164,11 @@ def voltage_min_objective_rule(model: LindistModelProtocol):
 
 def generation_curtailment_objective_rule(model: LindistModelProtocol):
     """
-    Minimize total generation curtailment.
+    Minimize total generation curtailment of generators and PV.
 
-    Penalizes difference between available generation and actual output,
-    normalized by total available generation (value in [0, 1]).
-    This is a linear objective.
+    Penalizes difference between available generation and actual output
+    (``X_p_available - p_X`` per device), normalized by total available
+    generation (value in [0, 1]). This is a linear objective.
 
     Parameters
     ----------
@@ -159,28 +181,24 @@ def generation_curtailment_objective_rule(model: LindistModelProtocol):
     """
     total_curtailment = 0
     total_available = 0
-    for device, ph in model.gen_device_phase_set:
+    for prefix, device in injector_devices(model):
+        available = _param(model, prefix, "p_available")
         for t in model.time_set:
-            total_available += pyo.value(model.gen_p_available[device, ph, t])
-            total_curtailment += (
-                model.gen_p_available[device, ph, t] - model.p_gen[device, ph, t]
-            )
+            total_available += pyo.value(available[device, t])
+            total_curtailment += available[device, t] - _p(model, prefix)[device, t]
     if total_available <= 0:
         return 0
     return total_curtailment / total_available
 
 
 def cost_minimization_rule(m):
-    """Minimize energy procurement cost from swing bus."""
+    """Minimize energy procurement cost from swing bus plus generation cost."""
     total_cost = 0
     for fb, tb, ph in m.branch_phase_set:
         for t in m.time_set:
             if fb in m.swing_bus_set:
                 total_cost += m.p_flow[fb, tb, ph, t] * m.price[t] * m.delta_t
-    for device, ph in m.gen_device_phase_set:
-        for t in m.time_set:
-            total_cost += m.p_gen[device, ph, t] * m.gen_cost[device, ph] * m.delta_t
-    return total_cost
+    return total_cost + gen_cost_rule(m)
 
 
 def substation_cost_objective_rule(model: LindistModelProtocol):
@@ -197,12 +215,12 @@ def substation_cost_objective_rule(model: LindistModelProtocol):
 
 
 def gen_cost_rule(model: LindistModelProtocol):
+    """Generation cost ``p_X * X_cost * delta_t`` of every generator and PV system."""
     generation_cost = 0
-    for device, ph in model.gen_device_phase_set:
+    for prefix, device in injector_devices(model):
+        cost = _param(model, prefix, "cost")[device]
         for t in model.time_set:
-            generation_cost += (
-                model.p_gen[device, ph, t] * model.gen_cost[device, ph] * model.delta_t
-            )
+            generation_cost += _p(model, prefix)[device, t] * cost * model.delta_t
     return generation_cost
 
 
@@ -447,17 +465,14 @@ def generator_violation_penalty(model: LindistModelProtocol, weight: float = 1e3
 
     Notes
     -----
-    Returns 0 if model has no generators.
+    Returns 0 if model has no generators or PV systems.
     Requires nonlinear solver.
     """
-    if len(model.gen_device_phase_set) == 0:
-        return 0
-
     penalty = 0
-    for device, ph in model.gen_device_phase_set:
-        s_rated_sq = pyo.value(model.gen_s_max[device, ph]) ** 2
+    for prefix, device in injector_devices(model):
+        s_rated_sq = pyo.value(_param(model, prefix, "s_max")[device]) ** 2
         for t in model.time_set:
-            s_sq = model.p_gen[device, ph, t] ** 2 + model.q_gen[device, ph, t] ** 2
+            s_sq = _p(model, prefix)[device, t] ** 2 + _q(model, prefix)[device, t] ** 2
             violation = s_sq - s_rated_sq
             penalty += pyo.sqrt(violation**2 + 1e-8) + violation
     return weight * 0.5 * penalty
@@ -485,14 +500,14 @@ def battery_violation_penalty(model: LindistModelProtocol, weight: float = 1e3):
     Returns 0 if model has no batteries.
     Requires nonlinear solver.
     """
-    if len(model.bat_phase_set) == 0:
+    if len(getattr(model, "bat_set", ())) == 0:
         return 0
 
     penalty = 0
-    for _id, ph in model.bat_phase_set:
-        s_rated_sq = pyo.value(model.s_bat_rated[_id, ph]) ** 2
+    for device in model.bat_set:
+        s_rated_sq = pyo.value(model.s_bat_rated[device]) ** 2
         for t in model.time_set:
-            s_sq = model.p_bat[_id, ph, t] ** 2 + model.q_bat[_id, ph, t] ** 2
+            s_sq = model.p_bat[device, t] ** 2 + model.q_bat[device, t] ** 2
             violation = s_sq - s_rated_sq
             penalty += pyo.sqrt(violation**2 + 1e-8) + violation
     return weight * 0.5 * penalty
@@ -677,7 +692,8 @@ def admm_s_down_penalty(m, rho: float = 1.0):
     """Quadratic penalty on this area's downstream (child) power.
 
     Applies to loads at dummy child buses whose P and Q targets are stored
-    in schedule columns '<child>.<phase>.p' and '<child>.<phase>.q'.
+    in schedule columns '<child>.<phase>.p' and '<child>.<phase>.q'. The
+    bus-phase load is the sum of the load devices on that bus-phase.
     """
     penalty = 0
 
@@ -689,10 +705,13 @@ def admm_s_down_penalty(m, rho: float = 1.0):
         q_param = getattr(m, f"schedule_{area_name}.{ph}.q", None)
         if p_param is None or q_param is None:
             continue
+        devices = m.load_devices_by_bus_phase.get((_id, ph), [])
 
         for t in m.time_set:
-            penalty += (m.p_load[_id, ph, t] - p_param[t]) ** 2
-            penalty += (m.q_load[_id, ph, t] - q_param[t]) ** 2
+            p_load = sum(m.p_load[device, ph, t] for device in devices)
+            q_load = sum(m.q_load[device, ph, t] for device in devices)
+            penalty += (p_load - p_param[t]) ** 2
+            penalty += (q_load - q_param[t]) ** 2
 
     return 0.5 * rho * penalty
 
