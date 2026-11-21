@@ -93,8 +93,8 @@ def test_loads_are_per_device_and_phase(continuous):
     p_load = continuous.p_load
     assert DEVICE_KEYS == list(p_load.columns[:4])
     l1 = p_load.loc[(p_load.device_name == "load.l1") & (p_load.t == 0)]
-    assert l1[["a", "b", "c"]].to_numpy() == pytest.approx(
-        [[pyo.value(continuous.model.p_load["load.l1", ph, 0]) for ph in "abc"]]
+    assert l1[["a", "b", "c"]].iloc[0].tolist() == pytest.approx(
+        [pyo.value(continuous.model.p_load["load.l1", ph, 0]) for ph in "abc"]
     )
     l3 = p_load.loc[(p_load.device_name == "load.l3") & (p_load.t == 0)]
     assert l3.a.isna().all()
