@@ -39,7 +39,8 @@ _BUS_LOAD_COLUMNS = ("cvr_p", "cvr_q", "load_shape")
 def to_gad_case(case) -> GadCase:
     """Convert a legacy ``distopf.Case`` to a ``GadCase``. ``case`` is not modified."""
     bus_names = dict(zip(case.bus_data["id"], case.bus_data["name"].astype(str)))
-    schedule_columns = list(case.schedules.columns)
+    # A schedule table without rows is no schedule (legacy shapes are ignored).
+    schedule_columns = [] if case.schedules.empty else list(case.schedules.columns)
     load_data = _load_data(case.bus_data, schedule_columns)
     return GadCase(
         branch_data=_branch_data(case.branch_data, bus_names),
@@ -180,7 +181,13 @@ def _device_parts(
 
 
 def _gen_shape(shape, schedule_columns: list[str]) -> str:
-    """A blank legacy shape means the "PV" schedule if there is one."""
+    """A blank legacy shape means the "PV" schedule if there is one.
+
+    Legacy cases without schedules ignore every shape (constant P), so the
+    shape is dropped.
+    """
+    if not set(schedule_columns) - {"time"}:
+        return ""
     if not _blank(shape):
         return _text(shape)
     return DEFAULT_GEN_SHAPE if DEFAULT_GEN_SHAPE in schedule_columns else ""
