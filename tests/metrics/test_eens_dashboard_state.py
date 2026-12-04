@@ -2,7 +2,9 @@ import dataclasses
 
 import pytest
 
-from distopf.metrics.dashboard.state import (
+pytest.importorskip("dash")  # distopf.metrics.dashboard needs Dash
+
+from distopf.metrics.dashboard.state import (  # noqa: E402
     default_scenario,
     eens_case_names,
     evaluate,

@@ -1430,5 +1430,29 @@ def dashboard(
     run_dashboard(case=loaded, host=host, port=port, open_browser=not no_browser)
 
 
+@distopf.command("eens-dashboard")
+@click.argument("case", required=False)
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", type=int, default=8050, show_default=True)
+@click.option("--no-browser", is_flag=True, help="Do not open a browser window.")
+def eens_dashboard(case: str | None, host: str, port: int, no_browser: bool) -> None:
+    """Explore EENS (Expected Energy Not Served) live, without running OPF.
+
+    CASE is a built-in case with line lengths (e.g. ``ieee123_eens``); the
+    first such case is used when omitted. Needs the ``distopf[dashboard]`` extra.
+    """
+    try:
+        from distopf.metrics.dashboard import run_eens_dashboard
+    except ImportError as exc:
+        raise click.ClickException(str(exc)) from exc
+    from distopf.metrics.dashboard.state import eens_case_names
+
+    if case is not None and case not in eens_case_names():
+        raise click.ClickException(
+            f"Unknown EENS case {case!r}; choose one of {eens_case_names()}."
+        )
+    run_eens_dashboard(case, host=host, port=port, open_browser=not no_browser)
+
+
 if __name__ == "__main__":  # pragma: no cover
     distopf()
