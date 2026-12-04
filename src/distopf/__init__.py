@@ -86,6 +86,7 @@ from distopf.plot import (
     plot_pq,
     plot_batteries,
     plot_system_timeseries,
+    plot_bus_timeseries,
 )
 from distopf.report import write_report
 
@@ -190,6 +191,7 @@ __all__ = [
     "plot_pq",
     "plot_batteries",
     "plot_system_timeseries",
+    "plot_bus_timeseries",
     "write_report",
     "CASES_DIR",
     "create_model",

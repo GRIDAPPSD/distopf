@@ -25,15 +25,15 @@ from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from distopf.results import PowerFlowResult
+from distopf.results import PHASE_COLUMNS, SOURCE_BUS_TYPES, PowerFlowResult
 
 if TYPE_CHECKING:
     from distopf.api import Case
 
-_PHASES = ("a", "b", "c", "s1", "s2")
+_PHASES = PHASE_COLUMNS
 _PHASE_IDX = {phase: i for i, phase in enumerate(_PHASES)}
 _LOAD_SLOTS = (*_PHASES, "s1s2")
-_SWING_TYPES = ("SWING", "SWING_FREE", "IN")
+_SWING_TYPES = SOURCE_BUS_TYPES
 _PHASE_RE = re.compile(r"[A-Za-z]\d|.")
 _ANGLES = np.exp(1j * np.array([0.0, -2 * np.pi / 3, 2 * np.pi / 3]))
 _EPS = 1e-10

@@ -11,7 +11,7 @@ from plotly.subplots import make_subplots
 
 from distopf.matrix_models.base import LinDistBase
 from distopf.api import Case
-from distopf.results import PowerFlowResult
+from distopf.results import PHASE_COLUMNS, SOURCE_BUS_TYPES, PowerFlowResult
 from distopf.utils.input_handlers import legacy_device_case
 
 
@@ -56,6 +56,21 @@ def _remove_empty_triplex_phases(df: pd.DataFrame) -> pd.DataFrame:
             if len(col_data) == 0 or (col_data == 0).all():
                 df = df.drop(columns=[col])
     return df
+
+
+def _category_x(fig: go.Figure) -> go.Figure:
+    """Treat bar x values (bus names) as categories.
+
+    Numeric names would otherwise put bars on a continuous axis where each is
+    one unit wide and nearly invisible.
+    """
+    fig.update_xaxes(type="category")
+    return fig
+
+
+def _label_distance_axis(fig: go.Figure, n_panels: int) -> None:
+    """One x-axis title under the middle phase panel instead of one per panel."""
+    fig.update_xaxes(title_text="Hops from source", row=1, col=(n_panels + 1) // 2)
 
 
 def plot_schedules(schedules: pd.DataFrame) -> go.Figure:
@@ -298,7 +313,7 @@ def voltage_differences(v1: pd.DataFrame, v2: pd.DataFrame, t=None) -> go.Figure
     )
     fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1].upper()))
     fig.for_each_xaxis(lambda a: a.update(title="Bus Name"))
-    return fig
+    return _category_x(fig)
 
 
 def plot_power_flows(
@@ -336,7 +351,7 @@ def plot_power_flows(
         q = _choose_t(q, t)
 
     id_vars = ["fb", "tb", "from_name", "to_name"]
-    phase_cols = [c for c in ["a", "b", "c", "s1", "s2"] if c in p.columns]
+    phase_cols = [c for c in PHASE_COLUMNS if c in p.columns]
 
     animation_frame = None
     if animate:
@@ -378,7 +393,7 @@ def plot_power_flows(
         f"yaxis{p_first_axis}_title": "Active Power (p.u.)",
     }
     fig.update_layout(**layout_updates)
-    return fig
+    return _category_x(fig)
 
 
 # def plot_power_flows(s: pd.DataFrame, t=None) -> go.Figure:
@@ -446,10 +461,6 @@ def plot_gens(p_gens: pd.DataFrame, q_gens: pd.DataFrame, t=None) -> go.Figure:
 
     p_gens = p_gens.copy()
     q_gens = q_gens.copy()
-    # Names must be categories: numeric names (e.g. from FBS) would put the
-    # bars on a continuous axis where each is one unit wide and nearly invisible.
-    p_gens["name"] = p_gens["name"].astype(str)
-    q_gens["name"] = q_gens["name"].astype(str)
 
     # Check if we should create animation
     animate = t is None and "t" in p_gens.columns and len(p_gens.t.unique()) > 1
@@ -510,7 +521,7 @@ def plot_gens(p_gens: pd.DataFrame, q_gens: pd.DataFrame, t=None) -> go.Figure:
     fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1].upper()))
     fig.update_yaxes(title_text="Active Power (p.u.)", row=2, col=1)
     fig.update_yaxes(title_text="Reactive Power (p.u.)", row=1, col=1)
-    return fig
+    return _category_x(fig)
 
 
 def plot_pq(p: pd.DataFrame, q: pd.DataFrame, t=None) -> go.Figure:
@@ -608,7 +619,7 @@ def plot_pq(p: pd.DataFrame, q: pd.DataFrame, t=None) -> go.Figure:
         yaxis4_title="Active Power (p.u.)",
         yaxis_title="Reactive Power (p.u.)",
     )
-    return fig
+    return _category_x(fig)
 
 
 def compare_flows(s1: pd.DataFrame, s2: pd.DataFrame, t=None) -> go.Figure:
@@ -708,7 +719,7 @@ def compare_flows(s1: pd.DataFrame, s2: pd.DataFrame, t=None) -> go.Figure:
         yaxis4_title="Active Power (p.u.)",
         yaxis_title="Reactive Power (p.u.)",
     )
-    return fig
+    return _category_x(fig)
 
 
 def plot_ders(ders: pd.DataFrame) -> go.Figure:
@@ -738,7 +749,7 @@ def plot_ders(ders: pd.DataFrame) -> go.Figure:
         labels={"name": "DER Bus Name"},
     )
     fig.for_each_annotation(lambda a: a.update(text=a.text.split("=")[-1]).upper())
-    return fig
+    return _category_x(fig)
 
 
 def plot_polar(p: pd.DataFrame, q: pd.DataFrame, t=None) -> go.Figure:
@@ -853,26 +864,58 @@ def plot_batteries(p: pd.DataFrame, soc: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def plot_system_timeseries(result: PowerFlowResult) -> go.Figure:
+# Comparison styling: color identifies the run, dash style the phase.
+RUN_COLORS = ["#1f5fa8", "#d62728", "#2ca02c", "#9467bd"]
+_PHASE_COLORS = {
+    "a": "#1f77b4",
+    "b": "#d62728",
+    "c": "#2ca02c",
+    "s1": "#9467bd",
+    "s2": "#ff7f0e",
+}
+_PHASE_DASHES = {"a": "solid", "b": "dash", "c": "dot", "s1": "solid", "s2": "dash"}
+ZERO_TOLERANCE = 1e-6  # p.u.; smaller values are solver noise, not data
+
+
+def _as_runs(
+    data: PowerFlowResult | dict[str, PowerFlowResult],
+) -> dict[str, PowerFlowResult]:
+    """``{label: result}``; a single result gets the empty label."""
+    return {"": data} if isinstance(data, PowerFlowResult) else dict(data)
+
+
+def plot_system_timeseries(
+    data: PowerFlowResult | dict[str, PowerFlowResult],
+) -> go.Figure:
     """Plot system-wide quantities over time.
 
-    Top row: minimum and maximum bus voltage per phase.
-    Bottom row: the system totals from ``PowerFlowResult.system_totals()``
-    (slack bus, load, generation, capacitor, battery, and loss power).
+    One result: per-phase minimum and maximum bus voltage, and every system
+    total from ``PowerFlowResult.system_totals()`` (slack bus, load,
+    generation, capacitor, battery and loss power).
+
+    ``{label: result}`` with several runs: maximum and minimum voltage and
+    slack bus P and Q, one line per run.
 
     Parameters
     ----------
-    result : PowerFlowResult
-        Result with a ``t`` column in its voltage table.
+    data : PowerFlowResult or dict of str to PowerFlowResult
+        Results with a ``t`` column in their voltage tables.
 
     Returns
     -------
     fig : Plotly figure object
     """
-    v = result.voltages
-    if v is None or "t" not in v.columns:
-        raise RuntimeError("Time-indexed voltage results are required.")
-    v = _remove_empty_triplex_phases(v)
+    runs = _as_runs(data)
+    for result in runs.values():
+        if result.voltages is None or "t" not in result.voltages.columns:
+            raise RuntimeError("Time-indexed voltage results are required.")
+    if len(runs) > 1:
+        return _system_timeseries_comparison(runs)
+    return _system_timeseries_single(next(iter(runs.values())))
+
+
+def _system_timeseries_single(result: PowerFlowResult) -> go.Figure:
+    v = _remove_empty_triplex_phases(result.voltages)
     phases = [ph for ph in _PHASE_ORDER if ph in v.columns]
 
     totals = result.system_totals()
@@ -923,6 +966,214 @@ def plot_system_timeseries(result: PowerFlowResult) -> go.Figure:
     return fig
 
 
+def _system_timeseries_comparison(runs: dict[str, PowerFlowResult]) -> go.Figure:
+    titles = [
+        "Max voltage (p.u.)",
+        "Min voltage (p.u.)",
+        "Slack bus P (p.u.)",
+        "Slack bus Q (p.u.)",
+    ]
+    fig = make_subplots(
+        rows=4, cols=1, shared_xaxes=True, subplot_titles=titles, vertical_spacing=0.06
+    )
+    for i, (label, result) in enumerate(runs.items()):
+        v = result.voltages
+        by_t = v.groupby("t")[[ph for ph in _PHASE_ORDER if ph in v.columns]]
+        totals = result.system_totals()
+        series = [
+            by_t.max().max(axis=1),
+            by_t.min().min(axis=1),
+            totals.get("slack_p"),
+            totals.get("slack_q"),
+        ]
+        for row, values in enumerate(series, start=1):
+            if values is None:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=values.index,
+                    y=values.to_numpy(),
+                    mode="lines+markers",
+                    name=label,
+                    legendgroup=label,
+                    showlegend=row == 1,
+                    line=dict(color=RUN_COLORS[i % len(RUN_COLORS)]),
+                ),
+                row=row,
+                col=1,
+            )
+    fig.update_xaxes(title_text="Time step", row=4, col=1)
+    fig.update_layout(height=900, title="System over time — runs compared")
+    return fig
+
+
+def _rows_for(df: Optional[pd.DataFrame], column: str, key: int) -> pd.DataFrame:
+    """Rows of ``df`` where ``column == key``, ordered by time step."""
+    if df is None or len(df) == 0 or column not in df.columns:
+        return pd.DataFrame()
+    rows = df.loc[df[column] == key]
+    if "t" not in rows.columns:
+        rows = rows.assign(t=0)
+    return rows.sort_values("t")
+
+
+def _first(df: pd.DataFrame, column: str, default):
+    """First value of ``df[column]``, or ``default`` if there is none."""
+    if column not in df.columns or len(df) == 0:
+        return default
+    return df[column].iloc[0]
+
+
+def _nonzero_phases(df: pd.DataFrame) -> list[str]:
+    """Phase columns with at least one value larger than ``ZERO_TOLERANCE``."""
+    return [
+        ph
+        for ph in _PHASE_COLORS
+        if ph in df.columns and (df[ph].abs() > ZERO_TOLERANCE).any()
+    ]
+
+
+def _bus_sections(result: PowerFlowResult, bus_id: int) -> dict[str, pd.DataFrame]:
+    """Rows of each per-phase result table at one bus, keyed by quantity."""
+    return {
+        "voltage": _rows_for(result.voltages, "id", bus_id),
+        "p_flow": _rows_for(result.active_power_flows, "tb", bus_id),
+        "q_flow": _rows_for(result.reactive_power_flows, "tb", bus_id),
+        "p_load": _rows_for(result.active_power_loads, "id", bus_id),
+        "q_load": _rows_for(result.reactive_power_loads, "id", bus_id),
+        "p_gen": _rows_for(result.active_power_generation, "id", bus_id),
+        "q_gen": _rows_for(result.reactive_power_generation, "id", bus_id),
+        "p_bat": _rows_for(result.battery_active_power, "id", bus_id),
+        "q_cap": _rows_for(result.capacitor_reactive_power, "id", bus_id),
+    }
+
+
+def plot_bus_timeseries(
+    data: PowerFlowResult | dict[str, PowerFlowResult],
+    bus_id: int,
+    t: Optional[int] = None,
+) -> go.Figure:
+    """Time series of every result quantity at one bus.
+
+    One row per quantity with data at the bus: voltage, power flowing into the
+    bus from its parent branch, load, generation, battery, capacitor and SOC.
+    Values below ``ZERO_TOLERANCE`` count as no data.
+
+    Parameters
+    ----------
+    data : PowerFlowResult or dict of str to PowerFlowResult
+        One result, or ``{label: result}`` to overlay runs (color = run,
+        dash = phase).
+    bus_id : int
+        Bus ``id`` (not name).
+    t : int, optional
+        Time step to mark with a dotted vertical line.
+
+    Returns
+    -------
+    fig : Plotly figure object
+    """
+    runs = _as_runs(data)
+    comparing = len(runs) > 1
+    first = next(iter(runs.values()))
+    from_name = _first(
+        _rows_for(first.active_power_flows, "tb", bus_id), "from_name", "parent"
+    )
+    titles = {
+        "voltage": "Voltage (p.u.)",
+        "p_flow": f"P flow from {from_name} (p.u.)",
+        "q_flow": f"Q flow from {from_name} (p.u.)",
+        "p_load": "Load P (p.u.)",
+        "q_load": "Load Q (p.u.)",
+        "p_gen": "Generator P (p.u.)",
+        "q_gen": "Generator Q (p.u.)",
+        "p_bat": "Battery P (p.u.)",
+        "q_cap": "Capacitor Q (p.u.)",
+        "soc": "Battery SOC (%)",
+    }
+    sections = {label: _bus_sections(result, bus_id) for label, result in runs.items()}
+    socs = {
+        label: _rows_for(result.soc, "id", bus_id) for label, result in runs.items()
+    }
+
+    def has_data(key: str) -> bool:
+        if key == "soc":
+            return any(len(df) > 0 for df in socs.values())
+        return any(_nonzero_phases(by_key[key]) for by_key in sections.values())
+
+    keys = [key for key in titles if has_data(key)]
+    if not keys:
+        fig = go.Figure()
+        fig.add_annotation(text="No results at this bus", showarrow=False)
+        fig.update_layout(xaxis_visible=False, yaxis_visible=False)
+        return fig
+
+    n_rows = len(keys)
+    fig = make_subplots(
+        rows=n_rows,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.25 / n_rows,
+        subplot_titles=[titles[key] for key in keys],
+    )
+    shown_in_legend = set()
+    for i, label in enumerate(runs):
+        run_color = RUN_COLORS[i % len(RUN_COLORS)]
+        for row, key in enumerate(keys, start=1):
+            if key == "soc":
+                soc = socs[label]
+                if len(soc) == 0:
+                    continue
+                fig.add_trace(
+                    go.Scatter(
+                        x=soc["t"],
+                        y=soc["value"] * 100,
+                        mode="lines+markers",
+                        name="SOC",
+                        legendgroup=label or "soc",
+                        legendgrouptitle_text=label or None,
+                        showlegend=(label, "soc") not in shown_in_legend,
+                        line=dict(color=run_color if comparing else "black"),
+                    ),
+                    row=row,
+                    col=1,
+                )
+                shown_in_legend.add((label, "soc"))
+                continue
+            df = sections[label][key]
+            for ph in _nonzero_phases(df):
+                if comparing:
+                    line = dict(color=run_color, dash=_PHASE_DASHES[ph])
+                else:
+                    line = dict(color=_PHASE_COLORS[ph])
+                fig.add_trace(
+                    go.Scatter(
+                        x=df["t"],
+                        y=df[ph],
+                        mode="lines+markers",
+                        name=f"Phase {ph.upper()}",
+                        legendgroup=label or ph,
+                        legendgrouptitle_text=label or None,
+                        showlegend=(label, ph) not in shown_in_legend,
+                        line=line,
+                    ),
+                    row=row,
+                    col=1,
+                )
+                shown_in_legend.add((label, ph))
+
+    name = _first(_rows_for(first.voltages, "id", bus_id), "name", bus_id)
+    fig.update_xaxes(title_text="Time step", row=n_rows, col=1)
+    if t is not None and len(_time_steps(first, "voltages")) > 1:
+        fig.add_vline(x=t, line_dash="dot", line_color="gray")
+    fig.update_layout(
+        title=f"Bus {name}" + (" — runs compared" if comparing else ""),
+        height=max(400, 180 * n_rows),
+        margin=dict(t=60, b=40, l=60, r=20),
+    )
+    return fig
+
+
 def calculate_nodal_distances(case):
     """
     Calculate the distance (number of hops) from each bus to the source (swing) bus.
@@ -940,9 +1191,7 @@ def calculate_nodal_distances(case):
     from collections import deque
 
     # Find real or decomposed input swing bus.
-    swing_buses = case.bus_data[
-        case.bus_data.bus_type.isin(["SWING", "SWING_FREE", "IN"])
-    ]
+    swing_buses = case.bus_data[case.bus_data.bus_type.isin(SOURCE_BUS_TYPES)]
     source_bus = swing_buses.at[swing_buses.index[0], "id"]
 
     # Build adjacency list
@@ -973,7 +1222,7 @@ def calculate_nodal_distances(case):
     return distances
 
 
-_PHASE_ORDER = ("a", "b", "c", "s1", "s2")
+_PHASE_ORDER = PHASE_COLUMNS
 
 
 def _time_steps(data, attr) -> list:
@@ -1164,7 +1413,7 @@ def plot_voltage_vs_distance(
                 col=col,
             )
 
-    fig.update_xaxes(title_text="Distance from Source Bus (hops)")
+    _label_distance_axis(fig, len(phases))
     fig.update_yaxes(title_text=y_label, row=1, col=1)
     fig.update_layout(title_text=title, hovermode="closest")
 
@@ -1309,7 +1558,7 @@ def plot_line_flow_vs_distance(
     if reference is not None:
         y_label = f"{flow_name} difference"
     else:
-        y_label = f"{flow_name} (kW)" if "Power" in flow_name else flow_name
+        y_label = f"{flow_name} (p.u.)" if "Power" in flow_name else flow_name
 
     fig = make_subplots(
         rows=1,
@@ -1364,7 +1613,7 @@ def plot_line_flow_vs_distance(
                 col=col,
             )
 
-    fig.update_xaxes(title_text="Distance from Source Bus (hops)")
+    _label_distance_axis(fig, len(phases))
     fig.update_yaxes(title_text=y_label, row=1, col=1)
     fig.update_layout(title_text=title, hovermode="closest")
 
@@ -1482,9 +1731,7 @@ def plot_network(
 
     # Compute global max power flow magnitude for consistent line thickness across frames
     _phase_cols = [
-        c
-        for c in ["a", "b", "c", "s1", "s2"]
-        if p_flow is not None and c in p_flow.columns
+        c for c in PHASE_COLUMNS if p_flow is not None and c in p_flow.columns
     ]
     _global_p_max = (
         float(p_flow[_phase_cols].fillna(0).sum(axis=1).abs().max())
@@ -1492,9 +1739,7 @@ def plot_network(
         else None
     )
     _phase_cols_q = [
-        c
-        for c in ["a", "b", "c", "s1", "s2"]
-        if q_flow is not None and c in q_flow.columns
+        c for c in PHASE_COLUMNS if q_flow is not None and c in q_flow.columns
     ]
     _global_q_max = (
         float(q_flow[_phase_cols_q].fillna(0).sum(axis=1).abs().max())
@@ -1628,18 +1873,21 @@ def plot_network(
         )
 
     fig.update_layout(
-        title=title,
+        # Three-line title at the top, clear of the legend row above the plot.
+        title=dict(text=title, y=0.97, yanchor="top"),
         plot_bgcolor="White",
         paper_bgcolor="White",
         title_font_color="Black",
         legend_font_color="Black",
         legend_bgcolor="White",
-        margin=dict(t=50, b=10, l=10, r=10),
+        margin=dict(t=140, b=10, l=10, r=10),
         xaxis=dict(visible=False),
         yaxis=dict(visible=False),
-        legend=dict(x=0.8, y=0.9),
-        font=dict(family="Droid Sans Mono", color="Black"),
-        # annotations=arrow_list[0:1],
+        legend=dict(
+            orientation="h", x=0, y=1, yanchor="bottom", bgcolor="rgba(0,0,0,0)"
+        ),
+        font=dict(family="system-ui, -apple-system, Segoe UI, sans-serif"),
+        dragmode="pan",
     )
 
     return fig
@@ -1793,9 +2041,9 @@ def _process_branch_data(
             int(tb): int(fb) for fb, tb in branch_data.loc[:, ["fb", "tb"]].to_numpy()
         }
         _s = p_flow.copy()
-        cols_to_drop = [c for c in ["a", "b", "c", "s1", "s2"] if c in _s.columns]
+        cols_to_drop = [c for c in PHASE_COLUMNS if c in _s.columns]
         _s = _s.drop(cols_to_drop, axis=1)
-        for ph in ["a", "b", "c", "s1", "s2"]:
+        for ph in PHASE_COLUMNS:
             if ph in p_flow.columns:
                 _s[ph] = p_flow[ph] + 1j * q_flow[ph]
         if "tb" not in _s.columns:
@@ -2237,9 +2485,7 @@ def _make_title(show_phases, show_reactive_power, width_quantity=None):
 
 def _make_asset_markers(bus_data, cap_data, gen_data, bat_data, node_size):
     # Add substation/input-boundary marker
-    substation_buses = bus_data.loc[
-        bus_data.bus_type.isin(["SWING", "SWING_FREE", "IN"]), :
-    ]
+    substation_buses = bus_data.loc[bus_data.bus_type.isin(SOURCE_BUS_TYPES), :]
     substation_trace = go.Scatter(
         x=substation_buses["x"],
         y=substation_buses["y"],
@@ -2337,6 +2583,12 @@ def _make_node_trace(bus_data, node_size, v_max, v_min):
             color=bus_data.color,
             line_width=node_size / 5,
             line_color="black",
+            colorbar=dict(
+                title=dict(text="V (p.u.)", side="right"),
+                thickness=10,
+                len=0.7,
+                outlinewidth=0,
+            ),
         ),
         showlegend=False,
         name="Buses",

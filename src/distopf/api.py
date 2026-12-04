@@ -5,6 +5,7 @@ import warnings
 import pandas as pd
 from typing import Any, Optional, TYPE_CHECKING
 from collections.abc import Callable
+from distopf.results import SOURCE_BUS_TYPES
 from distopf.utils.call_recorder import record_call
 
 logger = logging.getLogger("distopf")
@@ -225,6 +226,47 @@ def available_solvers(wrapper: str) -> list[str]:
     raise ValueError(f"Unknown wrapper: {wrapper!r}")
 
 
+def _check_solver_supports(
+    wrapper: Optional[str],
+    formulation: Optional[str],
+    objective: Any,
+    control_capacitors: bool,
+    control_regulators: bool,
+    solver: Optional[str],
+) -> None:
+    """Fail fast when ``solver`` cannot solve the problem this run would build.
+
+    Skipped without an explicit solver, for callable objectives (their form is
+    unknown) and for solvers missing from ``distopf.solver_support``.
+    """
+    if not solver or not isinstance(objective, str):
+        return
+    from distopf.solver_support import problem_class, solver_supports, solvers_for
+
+    if wrapper:
+        wrapper_name = wrapper.lower().strip()
+    elif formulation in _FORMULATION_REGISTRY:
+        wrapper_name = _FORMULATION_REGISTRY[formulation]["default_wrapper"]
+    else:
+        wrapper_name = "pyomo"
+    mi_controls = [
+        name
+        for name, enabled in (
+            ("capacitors", control_capacitors),
+            ("regulators", control_regulators),
+        )
+        if enabled
+    ]
+    problem = problem_class(formulation, objective, mi_controls, wrapper_name)
+    if solver_supports(wrapper_name, solver, problem) is False:
+        able = ", ".join(solvers_for(wrapper_name, problem)) or "none known"
+        raise ValueError(
+            f"Solver {solver!r} cannot solve this {problem} problem "
+            f"({formulation or 'lindist'} formulation, {objective} objective, "
+            f"{wrapper_name} wrapper). Solvers that can: {able}."
+        )
+
+
 def formulation_wrappers() -> dict[str, list[str]]:
     """Map each formulation name to its compatible wrappers, default first.
 
@@ -431,6 +473,12 @@ class Case:
         """The optimization model from last analysis (None if not yet run)."""
         return self._model
 
+    def _with_case_name(self, result):
+        """Fill ``result.case_name`` from this case's name when it is unset."""
+        if getattr(result, "case_name", "unset") is None:
+            result.case_name = self.name
+        return result
+
     @property
     def name(self) -> Optional[str]:
         """Name of the folder or file the case was loaded from (None if built in memory)."""
@@ -486,12 +534,15 @@ class Case:
             from distopf.fbs import FBS, run_fbs_with_opf_setpoints
 
             if opf_result is not None:
-                return run_fbs_with_opf_setpoints(self, opf_result)
-            return FBS(self).solve(max_iterations=100, tolerance=1e-6, verbose=False)
+                return self._with_case_name(
+                    run_fbs_with_opf_setpoints(self, opf_result)
+                )
+            result = FBS(self).solve(max_iterations=100, tolerance=1e-6, verbose=False)
+            return self._with_case_name(result)
         if solver == "opendss":
             from distopf.dss_importer.csv_to_dss_converter import run_opendss
 
-            return run_opendss(self, opf_result)
+            return self._with_case_name(run_opendss(self, opf_result))
         raise ValueError(
             f"Unknown power flow solver {solver!r}; use 'fbs' or 'opendss'"
         )
@@ -587,17 +638,18 @@ class Case:
         Parameters
         ----------
         objective : str or Callable, optional
-            Objective function for optimization. String options (case-insensitive):
-            - "loss_min" or "loss": Minimize total line losses (I^2*R when the
-              model has a current variable, otherwise quadratic P^2+Q^2)
-            - "loss_pq" / "loss_i2r": Force the (P^2+Q^2)*r or l*r loss form
-            - "curtail_min" or "curtail": Minimize DER curtailment (quadratic)
-            - "gen_max": Maximize generator output (linear)
-            - "load_min": Minimize substation power (linear)
-            - "target_p_3ph": Track per-phase active power target
-            - "target_q_3ph": Track per-phase reactive power target
-            - "target_p_total": Track total active power target
-            - "target_q_total": Track total reactive power target
+            Objective function for optimization. The names accepted depend on
+            the wrapper; ``distopf.solver_support.WRAPPER_OBJECTIVES`` lists
+            them with descriptions. Case-insensitive string options:
+
+            - pyomo and cvxpy: "loss_min" (I^2*R when the model has a current
+              variable, otherwise (P^2+Q^2)*r), "loss_pq", "loss_i2r",
+              "curtail_min", "substation_power", "voltage_min" (CVR),
+              "voltage_deviation", "cost_min", "gen_cost_substation_penalty"
+            - matrix: "loss_min", "curtail_min", "target_p_total",
+              "target_q_total", "target_p_3ph", "target_q_3ph" (target
+              objectives need ``target=``: a number, or three per-phase values)
+            - matrix_bess: as matrix, plus "loss_batt" and "none"
         control_variable : str, optional
             Control variable for generators. Options:
             - None or "": No control (power flow only)
@@ -668,6 +720,14 @@ class Case:
             self._log_schedule_summary()
 
             wrapper_cls, extra_kwargs = _resolve_wrapper(wrapper, formulation)
+            _check_solver_supports(
+                wrapper,
+                formulation,
+                objective,
+                control_capacitors,
+                control_regulators,
+                kwargs.get("solver"),
+            )
             kwargs.update(extra_kwargs)
 
             wrapper_obj = wrapper_cls(self)
@@ -689,7 +749,7 @@ class Case:
             logger.info(
                 "OPF completed (wrapper=%s, formulation=%s)", wrapper, formulation
             )
-            return result
+            return self._with_case_name(result)
         finally:
             if handler:
                 self._disable_verbose(handler)
@@ -1639,7 +1699,7 @@ def _validate_case_data(case: Case) -> None:
 
     # Check for a real or decomposed input swing bus.
     if case.bus_data is not None:
-        swing_mask = case.bus_data.bus_type.isin(["SWING", "SWING_FREE", "IN"])
+        swing_mask = case.bus_data.bus_type.isin(SOURCE_BUS_TYPES)
         swing_buses = case.bus_data[swing_mask]
         if len(swing_buses) == 0:
             raise ValueError("Case must contain at least one SWING or IN bus")
@@ -1945,7 +2005,7 @@ def modify_case(
     # Modify swing voltage
     if v_swing is not None:
         case.bus_data.loc[
-            case.bus_data.bus_type.isin(["SWING", "SWING_FREE", "IN"]),
+            case.bus_data.bus_type.isin(SOURCE_BUS_TYPES),
             ["v_a", "v_b", "v_c"],
         ] = v_swing
 

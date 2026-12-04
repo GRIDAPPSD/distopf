@@ -18,14 +18,10 @@ from dash import dcc, get_asset_url, html
 
 from distopf import CASES_DIR
 from distopf.api import Case, available_solvers, formulation_wrappers
-from distopf.dashboard.compare import (
-    MAX_PINNED,
-    PinnedRun,
-    comparison_table,
-    split_by_network,
-)
+from distopf.dashboard.compare import MAX_PINNED, PinnedRun
 from distopf.solver_support import WRAPPER_OBJECTIVES, solver_supports
-from distopf.report import summary_rows, totals_table
+from distopf.report import comparison_table, summary_rows, totals_table
+from distopf.utils.results_comparison import split_by_network
 from distopf.results import PowerFlowResult
 
 CONTROL_VARIABLES = [
@@ -156,13 +152,13 @@ def _case_card(initial_case: Optional[Case]) -> html.Section:
             html.Div(
                 [
                     html.Button(
-                        "Browse folder…",
+                        "Folder…",
                         id="browse-folder",
                         className="button",
                         title="A CSV case folder",
                     ),
                     html.Button(
-                        "Browse file…",
+                        "File…",
                         id="browse-file",
                         className="button",
                         title="An OpenDSS master (.dss) or CIM (.xml) file",
@@ -629,7 +625,7 @@ def comparison_summary(
 ) -> list:
     """Summary tab while runs are pinned: baseline picker, then the table."""
     header, rows = comparison_table(runs, baseline)
-    _, skipped = split_by_network(case, runs)
+    _, skipped = split_by_network(runs, next(iter(runs)))
     content: list = [
         html.P(f"Current: {current_label}", className="banner"),
         html.Div(

@@ -144,6 +144,12 @@ def solver_supports(wrapper: str, solver: str, problem: str) -> Optional[bool]:
     return problem in support
 
 
+def solvers_for(wrapper: str, problem: str) -> list[str]:
+    """Solvers in the tables that can solve ``problem`` under ``wrapper``."""
+    table = PYOMO_SOLVER_SUPPORT if wrapper == "pyomo" else CVXPY_SOLVER_SUPPORT
+    return [name for name, support in table.items() if problem in support]
+
+
 def parse_target(objective: str, text: Optional[str]) -> Optional[float | list[float]]:
     """``run_opf(target=...)`` value for a target objective, else None.
 
@@ -167,6 +173,7 @@ __all__ = [
     "TARGET_SIZES",
     "WRAPPER_OBJECTIVES",
     "parse_target",
+    "solvers_for",
     "problem_class",
     "solver_supports",
 ]

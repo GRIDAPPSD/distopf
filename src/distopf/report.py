@@ -16,9 +16,13 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 
-from distopf.results import PowerFlowResult
-
-_PHASE_COLUMNS = ["a", "b", "c", "s1", "s2"]
+from distopf.plot import (
+    plot_line_flow_vs_distance,
+    plot_system_timeseries,
+    plot_voltage_vs_distance,
+)
+from distopf.results import PHASE_COLUMNS, PowerFlowResult
+from distopf.utils.results_comparison import compare_runs, split_by_network
 
 
 def _has_rows(df: pd.DataFrame | None) -> bool:
@@ -94,7 +98,7 @@ def build_report_figures(result: PowerFlowResult) -> dict[str, list[go.Figure]]:
 def _voltage_range(v: pd.DataFrame | None) -> str:
     if v is None or len(v) == 0:
         return "n/a"
-    values = v[[c for c in _PHASE_COLUMNS if c in v.columns]].astype(float)
+    values = v[[c for c in PHASE_COLUMNS if c in v.columns]].astype(float)
     return f"{values.min().min():.4f} – {values.max().max():.4f}"
 
 
@@ -206,6 +210,188 @@ def totals_table(result: PowerFlowResult) -> TotalsTable | None:
     return TotalsTable(caption, ["Quantity", "Unit", *stats], rows)
 
 
+# ---------------------------------------------------------------------------
+# Comparing several runs
+# ---------------------------------------------------------------------------
+
+
+def _run_metrics(result: PowerFlowResult) -> dict[str, str]:
+    """Run summary plus mean system totals (with units) for one result."""
+    metrics = {label: value for label, value in summary_rows(result) if label != "Case"}
+    totals = totals_table(result)
+    if totals is not None:
+        column = totals.header.index("Mean" if "Mean" in totals.header else "Value")
+        for label, unit, *values in totals.rows:
+            metrics[f"{label} ({unit})"] = values[column - 2]
+    return metrics
+
+
+def _format_number(value: float, spec: str) -> str:
+    return "–" if pd.isna(value) else format(value, spec)
+
+
+def _difference_rows(
+    runs: dict[str, PowerFlowResult], baseline: str
+) -> list[list[str]]:
+    """Formatted ``compare_runs`` rows, in kW/kvar when the baseline case has
+    one ``s_base``."""
+    diffs = compare_runs(runs, baseline)
+    s_base = case_s_base(runs[baseline].case)
+    scale = s_base / 1e3 if s_base is not None else 1.0
+    units = (
+        {"p": "kW", "q": "kvar"} if s_base is not None else {"p": "p.u.", "q": "p.u."}
+    )
+    rows = [
+        [
+            "Max |ΔV| vs baseline (p.u.)",
+            *[_format_number(v, ".5f") for v in diffs.max_abs_dv],
+        ],
+        [
+            "Mean |ΔV| vs baseline (p.u.)",
+            *[_format_number(v, ".5f") for v in diffs.mean_abs_dv],
+        ],
+    ]
+    for part in ("p", "q"):
+        delta = diffs[f"slack_{part}_delta"] * scale
+        percent = diffs[f"slack_{part}_delta_pct"]
+        rows.append(
+            [
+                f"Slack {part.upper()} Δ vs baseline ({units[part]})",
+                *[_format_number(v, "+,.2f") for v in delta],
+            ]
+        )
+        rows.append(
+            [
+                f"Slack {part.upper()} Δ vs baseline (%)",
+                *["–" if pd.isna(v) else f"{v:+.2f}%" for v in percent],
+            ]
+        )
+    return rows
+
+
+def comparison_table(
+    runs: dict[str, PowerFlowResult], baseline: str
+) -> tuple[list[str], list[list[str]]]:
+    """``(header, rows)``: one column per run, one row per metric, then the
+    differences from ``runs[baseline]``. Totals are means over time steps."""
+    per_run = {label: _run_metrics(result) for label, result in runs.items()}
+    metric_names: list[str] = []
+    for metrics in per_run.values():
+        metric_names += [m for m in metrics if m not in metric_names]
+    rows = [
+        [name, *[per_run[label].get(name, "–") for label in runs]]
+        for name in metric_names
+    ]
+    header = [f"{label} (baseline)" if label == baseline else label for label in runs]
+    return ["Metric", *header], rows + _difference_rows(runs, baseline)
+
+
+def _titled(figures: list[go.Figure], label: str, default: str) -> list[go.Figure]:
+    for fig in figures:
+        fig.update_layout(title=f"{label}: {fig.layout.title.text or default}")
+    return figures
+
+
+def _voltage_comparison(
+    same: dict[str, PowerFlowResult], case, baseline: str, t: int | None
+) -> list[go.Figure]:
+    figures = [plot_voltage_vs_distance(case, same, title="Voltage vs distance", t=t)]
+    if baseline in same:
+        figures.append(
+            plot_voltage_vs_distance(
+                case,
+                same,
+                title=f"Voltage difference from {baseline}",
+                t=t,
+                reference=baseline,
+            )
+        )
+    return figures
+
+
+def _flow_comparison(
+    same: dict[str, PowerFlowResult], case, primary: str, t: int | None
+) -> list[go.Figure]:
+    figures = [
+        plot_line_flow_vs_distance(
+            case,
+            same,
+            title=f"{power_type.capitalize()} line flow vs distance",
+            t=t,
+            power_type=power_type,
+        )
+        for power_type in ("active", "reactive")
+    ]
+    branch_flows = same[primary].plot_power_flows()
+    branch_flows.update_layout(title=f"{primary}: power flow by branch")
+    return [*figures, branch_flows]
+
+
+def comparison_tabs(
+    runs: dict[str, PowerFlowResult],
+    baseline: str,
+    t: int | None = None,
+    primary: str | None = None,
+) -> dict[str, Callable[[], list[go.Figure]]]:
+    """Comparison versions of ``report_tabs`` for several runs.
+
+    Parameters
+    ----------
+    runs : dict of str to PowerFlowResult
+        Labelled results.
+    baseline : str
+        Label that voltage differences are taken from.
+    t : int, optional
+        Time step for the distance profiles; None animates over time steps.
+    primary : str, optional
+        Label whose network the profiles are drawn on and whose per-branch
+        flow chart and schedules are shown (default: ``baseline``). Profiles
+        include only runs on that network.
+
+    Returns
+    -------
+    dict
+        ``{tab title: build}`` like ``report_tabs``. Timeseries, Voltages and
+        Power Flows overlay the runs; other tabs show each run's own figures.
+    """
+    primary = primary or baseline
+    same, _ = split_by_network(runs, primary)
+    case = runs[primary].case
+    tab_names: list[str] = []
+    for result in runs.values():
+        tab_names += [name for name in report_tabs(result) if name not in tab_names]
+
+    tabs: dict[str, Callable[[], list[go.Figure]]] = {}
+    for name in tab_names:
+        if name == "Timeseries":
+            tabs[name] = lambda: [plot_system_timeseries(runs)]
+        elif name == "Voltages" and case is not None:
+            tabs[name] = lambda: _voltage_comparison(same, case, baseline, t)
+        elif name == "Power Flows" and case is not None:
+            tabs[name] = lambda: _flow_comparison(same, case, primary, t)
+        elif name == "Schedules":
+            tabs[name] = report_tabs(runs[primary]).get(name, lambda: [])
+        else:
+            tabs[name] = _per_run_builder(name, runs)
+    return tabs
+
+
+def _per_run_builder(
+    tab: str, runs: dict[str, PowerFlowResult]
+) -> Callable[[], list[go.Figure]]:
+    """Builder showing each run's own figures for ``tab``, titled by label."""
+
+    def build() -> list[go.Figure]:
+        figures = []
+        for label, result in runs.items():
+            builder = report_tabs(result).get(tab)
+            if builder is not None:
+                figures += _titled(builder(), label, tab)
+        return figures
+
+    return build
+
+
 def _totals_table_html(result: PowerFlowResult) -> str:
     table = totals_table(result)
     if table is None:
@@ -231,6 +417,7 @@ body { font-family: system-ui, sans-serif; margin: 0; background: #fff; color: #
 header { padding: 16px 24px; border-bottom: 1px solid #ddd; }
 h1 { font-size: 1.4em; margin: 0 0 8px 0; }
 .tables { display: flex; flex-wrap: wrap; gap: 16px 48px; align-items: flex-start; }
+.note { font-size: 0.8em; color: #666; margin: 6px 0 0 0; }
 table.summary { border-collapse: collapse; font-size: 0.9em; }
 table.summary caption { text-align: left; font-weight: 600; padding-bottom: 4px; }
 table.summary th { text-align: left; padding: 2px 16px 2px 0; color: #555; font-weight: 600; }
@@ -263,24 +450,10 @@ document.querySelectorAll("nav button").forEach(function (button) {
 """
 
 
-def render_report_html(
-    result: PowerFlowResult, include_plotlyjs: bool | str = True
-) -> str:
-    """Render the report as an HTML string.
-
-    Parameters
-    ----------
-    result : PowerFlowResult
-    include_plotlyjs : bool or str
-        Passed to ``plotly.io.to_html`` for the first figure: ``True`` embeds
-        plotly.js (works offline, ~4.5 MB), ``"cdn"`` loads it from the web.
-    """
-    tabs = build_report_figures(result)
-    if not tabs:
-        raise RuntimeError("Result has no data to plot.")
-    label = _case_label(result)
-    title = f"DistOPF Report — {label}" if label else "DistOPF Report"
-
+def _tabs_html(
+    tabs: dict[str, list[go.Figure]], include_plotlyjs: bool | str
+) -> tuple[str, str]:
+    """``(tab buttons, tab sections)`` HTML; plotly.js is included once."""
     buttons, sections = [], []
     plotlyjs = include_plotlyjs
     for i, (tab_name, figures) in enumerate(tabs.items()):
@@ -304,6 +477,86 @@ def render_report_html(
         sections.append(
             f'<section id="tab-{i}" class="tab{active}">{"".join(divs)}</section>'
         )
+    return "".join(buttons), "".join(sections)
+
+
+def _comparison_table_html(runs: dict[str, PowerFlowResult], baseline: str) -> str:
+    header, rows = comparison_table(runs, baseline)
+    head = "".join(
+        f'<th class="num">{html.escape(h)}</th>' if i else f"<th>{h}</th>"
+        for i, h in enumerate(header)
+    )
+    body = "".join(
+        f"<tr><th>{html.escape(label)}</th>"
+        + "".join(f'<td class="num">{html.escape(v)}</td>' for v in values)
+        + "</tr>"
+        for label, *values in rows
+    )
+    note = (
+        "Totals are means over time steps. Differences are each run minus the "
+        "baseline; |ΔV| covers every bus, phase and time step."
+    )
+    return (
+        '<div><table class="summary totals"><caption>Runs compared</caption>'
+        f'<tr>{head}</tr>{body}</table><p class="note">{html.escape(note)}</p></div>'
+    )
+
+
+def _as_runs(
+    data: PowerFlowResult | dict[str, PowerFlowResult],
+) -> dict[str, PowerFlowResult]:
+    if isinstance(data, PowerFlowResult):
+        return {"": data}
+    if not data:
+        raise ValueError("No results to report.")
+    return dict(data)
+
+
+def render_report_html(
+    data: PowerFlowResult | dict[str, PowerFlowResult],
+    include_plotlyjs: bool | str = True,
+    baseline: str | None = None,
+    t: int | None = None,
+) -> str:
+    """Render the report as an HTML string.
+
+    Parameters
+    ----------
+    data : PowerFlowResult or dict of str to PowerFlowResult
+        One result, or ``{label: result}`` for a comparison report: a table
+        of every run with differences from ``baseline``, and tabs that
+        overlay the runs (see ``comparison_tabs``).
+    include_plotlyjs : bool or str
+        Passed to ``plotly.io.to_html`` for the first figure: ``True`` embeds
+        plotly.js (works offline, ~4.5 MB), ``"cdn"`` loads it from the web.
+    baseline : str, optional
+        Comparison reports only: label of the reference run (default: the
+        first).
+    t : int, optional
+        Comparison reports only: draw the distance profiles at this time
+        step. By default they animate over all steps, which makes large
+        multi-step comparisons big (every frame holds every run).
+    """
+    runs = _as_runs(data)
+    if len(runs) == 1:
+        result = next(iter(runs.values()))
+        tabs = build_report_figures(result)
+        label = _case_label(result)
+        title = f"DistOPF Report — {label}" if label else "DistOPF Report"
+        header = _summary_table(result) + _totals_table_html(result)
+    else:
+        baseline = baseline or next(iter(runs))
+        if baseline not in runs:
+            raise ValueError(f"Baseline {baseline!r} is not one of {list(runs)}")
+        tabs = {
+            name: build()
+            for name, build in comparison_tabs(runs, baseline, t=t).items()
+        }
+        title = f"DistOPF Report — {len(runs)} runs compared"
+        header = _comparison_table_html(runs, baseline)
+    if not tabs:
+        raise RuntimeError("Result has no data to plot.")
+    buttons, sections = _tabs_html(tabs, include_plotlyjs)
 
     return f"""<!doctype html>
 <html lang="en">
@@ -316,10 +569,10 @@ def render_report_html(
 <body>
 <header>
 <h1>{html.escape(title)}</h1>
-<div class="tables">{_summary_table(result)}{_totals_table_html(result)}</div>
+<div class="tables">{header}</div>
 </header>
-<nav>{"".join(buttons)}</nav>
-{"".join(sections)}
+<nav>{buttons}</nav>
+{sections}
 <script>{_TAB_SCRIPT}</script>
 </body>
 </html>
@@ -327,16 +580,19 @@ def render_report_html(
 
 
 def write_report(
-    result: PowerFlowResult,
+    data: PowerFlowResult | dict[str, PowerFlowResult],
     path: Path | str = "distopf_report.html",
     include_plotlyjs: bool | str = True,
     open_browser: bool = False,
+    baseline: str | None = None,
+    t: int | None = None,
 ) -> Path:
-    """Write a self-contained HTML report of ``result`` and return its path.
+    """Write a self-contained HTML report and return its path.
 
     Parameters
     ----------
-    result : PowerFlowResult
+    data : PowerFlowResult or dict of str to PowerFlowResult
+        One result, or ``{label: result}`` to compare runs.
     path : Path or str
         Output file. Parent directories are created if needed.
     include_plotlyjs : bool or str
@@ -344,10 +600,21 @@ def write_report(
         ``"cdn"`` keeps the file small but needs internet access to render.
     open_browser : bool
         Open the written file in the default web browser.
+    baseline : str, optional
+        Comparison reports only: label of the reference run (default: the
+        first).
+    t : int, optional
+        Comparison reports only: draw distance profiles at one time step
+        instead of animating them (much smaller files).
+
+    Examples
+    --------
+    >>> write_report({"base": base_result, "load x1.2": heavy_result}, "compare.html")
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_report_html(result, include_plotlyjs), encoding="utf-8")
+    html_text = render_report_html(data, include_plotlyjs, baseline=baseline, t=t)
+    path.write_text(html_text, encoding="utf-8")
     if open_browser:
         webbrowser.open(path.resolve().as_uri())
     return path
@@ -356,6 +623,8 @@ def write_report(
 __all__ = [
     "TotalsTable",
     "build_report_figures",
+    "comparison_table",
+    "comparison_tabs",
     "render_report_html",
     "report_tabs",
     "summary_rows",

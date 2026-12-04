@@ -24,16 +24,17 @@ _FIELD_ALIASES = {
     "q_bats": "battery_reactive_power",
 }
 
-_PHASE_COLUMNS = ["a", "b", "c", "s1", "s2"]
+# Phase columns of the wide result tables, in display order.
+PHASE_COLUMNS = ("a", "b", "c", "s1", "s2")
 # Bus types that inject power from outside the network (same set plot_network marks).
-_SOURCE_BUS_TYPES = ["SWING", "SWING_FREE", "IN"]
+SOURCE_BUS_TYPES = ("SWING", "SWING_FREE", "IN")
 
 
 def _total_by_t(df: Optional[pd.DataFrame]) -> Optional[pd.Series]:
     """Sum a wide result table over all rows and phase/value columns, per time step."""
     if df is None or len(df) == 0:
         return None
-    columns = [c for c in _PHASE_COLUMNS + ["value"] if c in df.columns]
+    columns = [c for c in (*PHASE_COLUMNS, "value") if c in df.columns]
     if "t" not in df.columns:
         df = df.assign(t=0)
     return df.groupby("t")[columns].sum().sum(axis=1)
@@ -210,6 +211,48 @@ class PowerFlowResult:
     # Convenience methods
     # -------------------------------------------------------------------------
 
+    @property
+    def run_label(self) -> str:
+        """Short description of how this result was produced.
+
+        Built from the call recorded in ``metadata["call"]``, e.g.
+        ``"lindist/matrix/OSQP · loss_min · control PQ"`` for ``run_opf`` or
+        ``"OPENDSS power flow of OPF setpoints"`` for ``run_pf``. Falls back
+        to the result type and solver.
+        """
+        call = (self.metadata or {}).get("call") or {}
+        args = call.get("arguments") or {}
+        if call.get("method") == "run_opf":
+            from distopf.api import formulation_wrappers
+
+            formulation = args.get("formulation") or "lindist"
+            wrapper = args.get("wrapper") or (
+                formulation_wrappers()[formulation][0]
+                if args.get("formulation")
+                else "pyomo"
+            )
+            method = "/".join(
+                part for part in (formulation, wrapper, args.get("solver")) if part
+            )
+            objective = args.get("objective")
+            if not isinstance(objective, str):
+                objective = "custom objective"
+            control = args.get("control_variable")
+            control_text = (
+                "case control" if control is None else f"control {control or 'none'}"
+            )
+            parts = [method, objective, control_text]
+            if args.get("control_capacitors"):
+                parts.append("switched caps")
+            if args.get("control_regulators"):
+                parts.append("regulator taps")
+            return " · ".join(parts)
+        if call.get("method") == "run_pf":
+            solver = str(args.get("solver") or "fbs").upper()
+            suffix = " of OPF setpoints" if args.get("opf_result") else ""
+            return f"{solver} power flow{suffix}"
+        return f"{self.result_type} ({self.solver})"
+
     def to_dict(self) -> dict:
         """Return all result attributes as a dictionary.
 
@@ -341,7 +384,7 @@ class PowerFlowResult:
         totals = {}
         if self.case is not None:
             bus_data = self.case.bus_data
-            source_ids = bus_data.loc[bus_data.bus_type.isin(_SOURCE_BUS_TYPES), "id"]
+            source_ids = bus_data.loc[bus_data.bus_type.isin(SOURCE_BUS_TYPES), "id"]
             for col, flows in (
                 ("slack_p", self.active_power_flows),
                 ("slack_q", self.reactive_power_flows),
@@ -434,8 +477,14 @@ class PowerFlowResult:
         show_phases: str = "abc",
         show_reactive_power: bool = False,
         t: Optional[int] = None,
+        line_width: Optional[str] = None,
     ):
-        """Plot network visualization with results."""
+        """Plot network visualization with results.
+
+        ``line_width`` picks the branch quantity drawn as line width: "p",
+        "q", or (when the result has currents, e.g. from FBS or OpenDSS) "i",
+        "i2r" or "i2x". See ``distopf.plot.plot_network``.
+        """
         if self.voltages is None:
             raise RuntimeError("No results available.")
         from distopf.plot import plot_network
@@ -448,6 +497,7 @@ class PowerFlowResult:
             show_phases=show_phases,
             show_reactive_power=show_reactive_power,
             t=t,
+            line_width=line_width,
         )
 
     def plot_voltage_vs_distance(
@@ -548,6 +598,90 @@ class PowerFlowResult:
 
         return plot_system_timeseries(self)
 
+    def plot_loads(self, t: Optional[int] = None):
+        """Plot load active and reactive power at each bus."""
+        if self.active_power_loads is None or self.reactive_power_loads is None:
+            raise RuntimeError("No load results available.")
+        from distopf.plot import plot_pq
+
+        return plot_pq(self.active_power_loads, self.reactive_power_loads, t=t)
+
+    def plot_gens_polar(self, t: Optional[int] = None):
+        """Plot generator operating points (P, Q) in polar form."""
+        if (
+            self.active_power_generation is None
+            or self.reactive_power_generation is None
+        ):
+            raise RuntimeError("No generator results available.")
+        from distopf.plot import plot_polar
+
+        return plot_polar(
+            self.active_power_generation, self.reactive_power_generation, t=t
+        )
+
+    def compare_voltages(self, other: "PowerFlowResult", t: Optional[int] = None):
+        """Plot this result's bus voltages next to ``other``'s."""
+        from distopf.plot import compare_voltages
+
+        return compare_voltages(
+            self._require(self.voltages, "voltage"),
+            self._require(other.voltages, "voltage"),
+            t=t,
+        )
+
+    def plot_voltage_differences(
+        self, other: "PowerFlowResult", t: Optional[int] = None
+    ):
+        """Plot bus voltage differences, this result minus ``other``."""
+        from distopf.plot import voltage_differences
+
+        return voltage_differences(
+            self._require(self.voltages, "voltage"),
+            self._require(other.voltages, "voltage"),
+            t=t,
+        )
+
+    def compare_power_flows(
+        self,
+        other: "PowerFlowResult",
+        power_type: str = "active",
+        t: Optional[int] = None,
+    ):
+        """Plot this result's branch flows next to ``other``'s.
+
+        ``power_type`` is "active" or "reactive".
+        """
+        from distopf.plot import compare_flows
+
+        if power_type not in ("active", "reactive"):
+            raise ValueError("power_type must be 'active' or 'reactive'.")
+        attr = f"{power_type}_power_flows"
+        return compare_flows(
+            self._require(getattr(self, attr), "power flow"),
+            self._require(getattr(other, attr), "power flow"),
+            t=t,
+        )
+
+    @staticmethod
+    def _require(table: Optional[pd.DataFrame], what: str) -> pd.DataFrame:
+        if table is None:
+            raise RuntimeError(f"No {what} results available.")
+        return table
+
+    def plot_bus(self, bus_id: int, t: Optional[int] = None):
+        """Plot every result quantity at one bus over time.
+
+        Parameters
+        ----------
+        bus_id : int
+            Bus ``id`` (not name).
+        t : int, optional
+            Time step to mark with a vertical line.
+        """
+        from distopf.plot import plot_bus_timeseries
+
+        return plot_bus_timeseries(self, bus_id, t=t)
+
     def report(
         self,
         path: Path | str = "distopf_report.html",
@@ -588,4 +722,4 @@ class PowerFlowResult:
         run_dashboard(result=self, port=port, open_browser=open_browser, **run_kwargs)
 
 
-__all__ = ["PowerFlowResult"]
+__all__ = ["PHASE_COLUMNS", "SOURCE_BUS_TYPES", "PowerFlowResult"]

@@ -33,17 +33,14 @@ from distopf import CASES_DIR
 from distopf.api import Case, create_case, formulation_wrappers
 from distopf.dashboard.compare import (
     CURRENT_LABEL,
-    comparison_tab_figures,
     MAX_PINNED,
     PinnedRun,
     case_label,
-    run_label,
     unique_label,
 )
 from distopf.dashboard.file_dialog import ask_case_path
 from distopf.dashboard.figures import (
     SELECTION_TRACE_INDEX,
-    bus_detail_figure,
     bus_positions,
     dashboard_style,
     network_figure,
@@ -63,9 +60,9 @@ from distopf.dashboard.layout import (
     header_status,
     summary_tables,
 )
-from distopf.plot import CURRENT_LINE_WIDTHS
-from distopf.report import report_tabs
-from distopf.results import PowerFlowResult
+from distopf.plot import CURRENT_LINE_WIDTHS, plot_bus_timeseries
+from distopf.report import comparison_tabs, report_tabs
+from distopf.results import SOURCE_BUS_TYPES, PowerFlowResult
 from distopf.solver_support import TARGET_SIZES, parse_target, problem_class
 
 logger = logging.getLogger(__name__)
@@ -224,7 +221,7 @@ def run_case(
 _OVERRIDE_TARGETS: dict[str, tuple[list[str], Optional[list[str]]]] = {
     "v_min": (["v_min"], None),
     "v_max": (["v_max"], None),
-    "v_swing": (["v_a", "v_b", "v_c"], ["SWING", "SWING_FREE", "IN"]),
+    "v_swing": (["v_a", "v_b", "v_c"], list(SOURCE_BUS_TYPES)),
     "cvr_p": (["cvr_p"], None),
     "cvr_q": (["cvr_q"], None),
 }
@@ -537,15 +534,7 @@ def create_app(
                 state.clear_results()
                 state.result = result
                 state.view = "opf"
-                state.run_label = run_label(
-                    analysis,
-                    objective,
-                    control_variable,
-                    formulation,
-                    wrapper,
-                    solver,
-                    pf_solver,
-                )
+                state.run_label = result.run_label
                 messages.append(_run_message(result))
                 if analysis == "opf":
                     state.opf_result = result
@@ -780,7 +769,7 @@ def create_app(
         if tab == SELECTED_BUS_TAB:
             if bus_id is None:
                 return html.P("Click a bus on the network.", className="hint")
-            figure = bus_detail_figure(runs if comparing else state.result, bus_id, t)
+            figure = plot_bus_timeseries(runs if comparing else state.result, bus_id, t)
             return dcc.Graph(figure=dashboard_style(figure))
         if tab not in report_tabs(state.result):
             return no_update
@@ -788,9 +777,8 @@ def create_app(
         try:
             if comparing:
                 t = t if len(time_steps(state.result)) > 1 else None
-                figures = comparison_tab_figures(
-                    tab, state.case, runs, t, state.baseline
-                )
+                tabs = comparison_tabs(runs, state.baseline, t, primary=CURRENT_LABEL)
+                figures = tabs[tab]() if tab in tabs else []
             else:
                 figures = report_tabs(state.result)[tab]()
         except Exception as exc:

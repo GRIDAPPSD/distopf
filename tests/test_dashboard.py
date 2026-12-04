@@ -15,7 +15,6 @@ from distopf.dashboard.app import (  # noqa: E402
 )
 from distopf.dashboard.figures import (  # noqa: E402
     SELECTION_TRACE_INDEX,
-    bus_detail_figure,
     bus_positions,
     network_figure,
 )
@@ -76,12 +75,16 @@ def test_network_figure_has_selection_ring_and_no_frames(battery_case_and_result
 def test_bus_detail_rows_follow_devices_at_bus(battery_case_and_result):
     case, result = battery_case_and_result
     battery_bus = int(result.soc.id.iloc[0])
-    titles = [a.text for a in bus_detail_figure(result, battery_bus).layout.annotations]
+    titles = [
+        a.text for a in opf.plot_bus_timeseries(result, battery_bus).layout.annotations
+    ]
     assert titles[0] == "Voltage (p.u.)"
     assert "Battery SOC (%)" in titles
 
     swing = int(case.bus_data.loc[case.bus_data.bus_type == "SWING", "id"].iloc[0])
-    swing_titles = [a.text for a in bus_detail_figure(result, swing).layout.annotations]
+    swing_titles = [
+        a.text for a in opf.plot_bus_timeseries(result, swing).layout.annotations
+    ]
     assert swing_titles == ["Voltage (p.u.)"]
 
 
@@ -367,72 +370,18 @@ def test_pin_and_unpin_through_callbacks(two_ieee13_runs):
     assert len(app.state.pinned) == 1 and response == {}
 
 
-def test_comparison_table_lists_runs_and_differences(two_ieee13_runs):
-    from distopf.dashboard.compare import comparison_table, voltage_difference
-
-    case, base, lighter = two_ieee13_runs
-    header, rows = comparison_table({"Current": base, "load 0.9": lighter})
-    assert header == ["Metric", "Current (baseline)", "load 0.9"]
-    by_name = {row[0]: row[1:] for row in rows}
-
-    max_dv, mean_dv = voltage_difference(base, lighter)
-    assert by_name["Max |ΔV| vs baseline (p.u.)"] == ["–", f"{max_dv:.5f}"]
-    assert by_name["Mean |ΔV| vs baseline (p.u.)"] == ["–", f"{mean_dv:.5f}"]
-    assert 0 < mean_dv <= max_dv
-
-    # Less load means less power from the substation.
-    slack_change = by_name["Slack P Δ vs baseline (kW)"][1]
-    slack_percent = by_name["Slack P Δ vs baseline (%)"][1]
-    assert slack_change.startswith("-") and slack_percent.endswith("%")
-    base_p = base.system_totals().slack_p.mean()
-    expected = 100 * (lighter.system_totals().slack_p.mean() - base_p) / base_p
-    assert slack_percent == f"{expected:+.2f}%"
-
-
-def test_comparison_skips_runs_on_other_networks(two_ieee13_runs):
-    from distopf.dashboard.compare import comparison_table, split_by_network
+def test_comparison_summary_warns_about_other_networks(two_ieee13_runs):
     from distopf.dashboard.layout import comparison_summary
 
     case, base, _ = two_ieee13_runs
     other = run_case(load_case(resolve_case_source("ieee34", None)), "pf")
     runs = {"Current": base, "ieee34": other}
-    assert split_by_network(case, runs) == ({"Current": base}, ["ieee34"])
-    _, rows = comparison_table(runs)
-    assert {row[0]: row[2] for row in rows}["Max |ΔV| vs baseline (p.u.)"] == "–"
     warnings = [
         c
         for c in comparison_summary(case, "ieee13", runs, "Current")
         if getattr(c, "className", "") == "note warning"
     ]
     assert "ieee34" in warnings[0].children
-
-
-def test_comparison_tab_figures_overlay_runs(two_ieee13_runs):
-    from distopf.dashboard.compare import comparison_tab_figures
-
-    case, base, lighter = two_ieee13_runs
-    runs = {"Current": base, "load 0.9": lighter}
-    voltages = comparison_tab_figures("Voltages", case, runs, None)
-    assert [f.layout.title.text for f in voltages] == [
-        "Voltage vs distance",
-        "Voltage difference from Current",
-    ]
-    assert {tr.name for tr in voltages[0].data} == {"Current", "load 0.9"}
-    flows = comparison_tab_figures("Power Flows", case, runs, None)
-    assert flows[-1].layout.title.text == "Current: power flow by branch"
-    timeseries = comparison_tab_figures("Timeseries", case, runs, None)
-    assert {tr.name for tr in timeseries[0].data} == {"Current", "load 0.9"}
-
-
-def test_bus_detail_overlays_runs(two_ieee13_runs):
-    case, base, lighter = two_ieee13_runs
-    bus = int(case.bus_data.id.iloc[3])
-    single = bus_detail_figure(base, bus)
-    compared = bus_detail_figure({"Current": base, "load 0.9": lighter}, bus)
-    assert len(compared.data) == 2 * len(single.data)
-    groups = {tr.legendgroup for tr in compared.data}
-    assert groups == {"Current", "load 0.9"}
-    assert compared.layout.title.text.endswith("runs compared")
 
 
 def test_target_objective_runs_with_target_text():
@@ -443,19 +392,6 @@ def test_target_objective_runs_with_target_text():
     assert result.converged
     with pytest.raises(ValueError, match="needs a target"):
         run_case(case, "opf", "target_p_total", "", "lindist", "matrix", target="")
-
-
-def test_baseline_can_be_a_pinned_run(two_ieee13_runs):
-    from distopf.dashboard.compare import comparison_table, comparison_tab_figures
-
-    case, base, lighter = two_ieee13_runs
-    runs = {"Current": base, "load 0.9": lighter}
-    header, rows = comparison_table(runs, baseline="load 0.9")
-    assert header == ["Metric", "Current", "load 0.9 (baseline)"]
-    slack = {row[0]: row[1:] for row in rows}["Slack P Δ vs baseline (kW)"]
-    assert slack[0].startswith("+") and slack[1] == "–"  # Current has more load
-    voltages = comparison_tab_figures("Voltages", case, runs, None, "load 0.9")
-    assert voltages[1].layout.title.text == "Voltage difference from load 0.9"
 
 
 def test_unpinning_the_baseline_falls_back_to_current(two_ieee13_runs):

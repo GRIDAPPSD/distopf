@@ -3,7 +3,7 @@ from functools import cache
 import numpy as np
 import pandas as pd
 import distopf as opf
-from distopf.matrix_models.base import LinDistBase
+from distopf.matrix_models.base import LinDistBase, with_int_branch_keys
 from distopf.utils.input_handlers import get
 
 
@@ -160,4 +160,4 @@ class LinDistModelQGen(LinDistBase):
             s_df.loc[self.x_maps[ph].bj.to_numpy() + 1, ph] = (
                 x[self.x_maps[ph].pij] + 1j * x[self.x_maps[ph].qij]
             )
-        return s_df
+        return with_int_branch_keys(s_df)
