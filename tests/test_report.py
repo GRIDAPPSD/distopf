@@ -25,7 +25,7 @@ def test_report_writes_one_tab_per_available_plot(single_step_result, tmp_path):
     text = path.read_text(encoding="utf-8")
     assert text.startswith("<!doctype html>")
     tabs = list(build_report_figures(single_step_result))
-    assert tabs == ["Network", "Voltages", "Power Flows", "Profiles"]
+    assert tabs == ["Network", "Voltages", "Power Flows"]
     for tab in tabs:
         assert f">{tab}</button>" in text
 
@@ -58,12 +58,16 @@ def test_network_edge_traces_are_grouped_and_fixed_across_frames(multi_step_resu
     assert all(len(frame.data) == len(fig.data) for frame in fig.frames)
 
 
-def test_profiles_tab_has_voltage_active_and_reactive_flow(single_step_result):
-    profiles = build_report_figures(single_step_result)["Profiles"]
-    titles = [fig.layout.title.text for fig in profiles]
-    assert len(profiles) == 3
-    assert any("Active" in t for t in titles)
-    assert any("Reactive" in t for t in titles)
+def test_voltage_and_flow_tabs_lead_with_distance_profiles(single_step_result):
+    tabs = build_report_figures(single_step_result)
+    (voltages,) = tabs["Voltages"]
+    assert voltages.layout.title.text == "Voltage vs Distance from Source"
+    flows = tabs["Power Flows"]
+    assert [fig.layout.title.text for fig in flows[:2]] == [
+        "Active Line Flow vs Distance from Source",
+        "Reactive Line Flow vs Distance from Source",
+    ]
+    assert len(flows) == 3  # plus the per-branch flow plot
 
 
 def test_system_timeseries_slack_power_matches_flows(multi_step_result):
@@ -112,3 +116,26 @@ def test_report_totals_in_pu_without_case(single_step_result):
     assert "<td>p.u.</td>" in text
     assert ">Load P</th>" in text
     assert "Slack bus P" not in text
+
+
+def test_schedules_plot_handles_many_columns():
+    import pandas as pd
+
+    schedules = pd.DataFrame({"time": range(4)})
+    for i in range(60):
+        schedules[f"load_{i}"] = 1.0
+    fig = opf.plot.plot_schedules(schedules)
+    assert len(fig.data) == 60
+
+
+def test_fbs_generator_names_match_opf_and_plot_as_categories():
+    case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_30der")
+    fbs = case.run_pf()
+    opf_result = case.run_opf("loss_min", control_variable="PQ")
+    # FBS names generators by their bus, as strings, like the OPF backends.
+    columns = ["id", "name"]
+    fbs_names = fbs.active_power_generation[columns].drop_duplicates()
+    opf_names = opf_result.active_power_generation[columns].drop_duplicates()
+    assert fbs_names.reset_index(drop=True).equals(opf_names.reset_index(drop=True))
+    fig = fbs.plot_gens()
+    assert all(isinstance(x, str) for x in fig.data[0].x)

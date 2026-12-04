@@ -1394,5 +1394,41 @@ def validate(config: Path, as_json: bool) -> None:
         _handle_error(exc, as_json=as_json, exit_code=EXIT_VALIDATION_ERROR)
 
 
+@distopf.command()
+@click.argument("case", required=False)
+@click.option("--start-step", type=int, default=0, show_default=True)
+@click.option("--n-steps", type=int, default=1, show_default=True)
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", type=int, default=8050, show_default=True)
+@click.option("--no-browser", is_flag=True, help="Do not open a browser window.")
+def dashboard(
+    case: str | None,
+    start_step: int,
+    n_steps: int,
+    host: str,
+    port: int,
+    no_browser: bool,
+) -> None:
+    """Open the interactive dashboard, optionally preloading CASE.
+
+    CASE is a CSV case folder, .dss or .xml file, or the name of a built-in
+    case (e.g. ``ieee123``). Needs the ``distopf[dashboard]`` extra.
+    """
+    try:
+        from distopf.dashboard import run_dashboard
+    except ImportError as exc:
+        raise click.ClickException(str(exc)) from exc
+    from distopf import CASES_DIR
+    from distopf.api import create_case
+
+    loaded = None
+    if case is not None:
+        path = Path(case)
+        if not path.exists() and (CASES_DIR / "csv" / case).is_dir():
+            path = CASES_DIR / "csv" / case
+        loaded = create_case(path, start_step=start_step, n_steps=n_steps)
+    run_dashboard(case=loaded, host=host, port=port, open_browser=not no_browser)
+
+
 if __name__ == "__main__":  # pragma: no cover
     distopf()

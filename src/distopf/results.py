@@ -577,5 +577,15 @@ class PowerFlowResult:
             self, path, include_plotlyjs=include_plotlyjs, open_browser=open_browser
         )
 
+    def dashboard(self, port: int = 8050, open_browser: bool = True, **run_kwargs):
+        """Open this result (and its case) in the interactive Dash dashboard.
+
+        Blocks until the server is stopped. Needs ``distopf[dashboard]``.
+        Extra keyword arguments go to ``Dash.run`` (e.g. ``jupyter_mode="tab"``).
+        """
+        from distopf.dashboard import run_dashboard
+
+        run_dashboard(result=self, port=port, open_browser=open_browser, **run_kwargs)
+
 
 __all__ = ["PowerFlowResult"]

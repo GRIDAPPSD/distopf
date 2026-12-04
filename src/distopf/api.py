@@ -1,4 +1,5 @@
 from pathlib import Path
+import functools
 import logging
 import warnings
 import pandas as pd
@@ -185,6 +186,59 @@ def _resolve_wrapper(wrapper: Optional[str], formulation: Optional[str]) -> tupl
             )
 
     return registry[wrapper], extra_kwargs
+
+
+_PYOMO_SOLVER_CANDIDATES = (
+    "ipopt",
+    "bonmin",
+    "couenne",
+    "mindtpy",
+    "gurobi",
+    "appsi_highs",
+    "highs",
+    "scip",
+    "glpk",
+    "cbc",
+)
+
+
+@functools.cache
+def available_solvers(wrapper: str) -> list[str]:
+    """Solver names usable as ``run_opf(wrapper=wrapper, solver=...)`` here.
+
+    ``"pyomo"`` lists the known Pyomo solvers that are installed; the matrix,
+    matrix_bess and cvxpy wrappers accept any installed CVXPY solver. The
+    result is cached because checking Pyomo solvers takes about a second.
+    """
+    if wrapper == "pyomo":
+        import pyomo.environ as pyo
+
+        return [
+            name
+            for name in _PYOMO_SOLVER_CANDIDATES
+            if pyo.SolverFactory(name).available(exception_flag=False)
+        ]
+    if wrapper in ("matrix", "matrix_bess", "cvxpy"):
+        import cvxpy as cp
+
+        return list(cp.installed_solvers())
+    raise ValueError(f"Unknown wrapper: {wrapper!r}")
+
+
+def formulation_wrappers() -> dict[str, list[str]]:
+    """Map each formulation name to its compatible wrappers, default first.
+
+    Examples
+    --------
+    >>> formulation_wrappers()["lindist"]
+    ['pyomo', 'matrix', 'cvxpy']
+    """
+    options = {}
+    for name, info in _FORMULATION_REGISTRY.items():
+        default = info["default_wrapper"]
+        others = [w for w in info["compatible_wrappers"] if w != default]
+        options[name] = [default, *others]
+    return options
 
 
 class Case:
@@ -376,6 +430,13 @@ class Case:
     def model(self) -> Optional["LinDistBase"]:
         """The optimization model from last analysis (None if not yet run)."""
         return self._model
+
+    @property
+    def name(self) -> Optional[str]:
+        """Name of the folder or file the case was loaded from (None if built in memory)."""
+        if self._source_path is None:
+            return None
+        return Path(self._source_path).name
 
     # -------------------------------------------------------------------------
     # Analysis Methods

@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import webbrowser
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -28,45 +29,66 @@ def _is_multi_step(df: pd.DataFrame | None) -> bool:
     return df is not None and "t" in df.columns and df["t"].nunique() > 1
 
 
-def build_report_figures(result: PowerFlowResult) -> dict[str, list[go.Figure]]:
-    """Return ``{tab title: figures}`` for every plot the result has data for."""
-    from distopf import plot
+def _network_figures(result: PowerFlowResult) -> list[go.Figure]:
+    network = result.plot_network()
+    network.update_layout(height=800)
+    return [network]
 
+
+def _flow_profile_figures(result: PowerFlowResult) -> list[go.Figure]:
+    return [
+        result.plot_line_flow_vs_distance(
+            power_type=power_type,
+            title=f"{power_type.capitalize()} Line Flow vs Distance from Source",
+        )
+        for power_type in ("active", "reactive")
+    ]
+
+
+def report_tabs(
+    result: PowerFlowResult,
+) -> dict[str, Callable[[], list[go.Figure]]]:
+    """Return ``{tab title: build}`` for every plot group the result has data for.
+
+    Each ``build()`` returns that tab's figures. Building is deferred so callers
+    such as the Dash dashboard only pay for the tab being shown.
+    """
     case = result.case
-    p_flow, q_flow = result.active_power_flows, result.reactive_power_flows
-    has_flows = _has_rows(p_flow) and _has_rows(q_flow)
-    tabs: dict[str, list[go.Figure]] = {}
+    has_voltages = _has_rows(result.voltages)
+    has_flows = _has_rows(result.active_power_flows) and _has_rows(
+        result.reactive_power_flows
+    )
+    tabs: dict[str, Callable[[], list[go.Figure]]] = {}
 
-    if case is not None and _has_rows(result.voltages):
-        network = result.plot_network()
-        network.update_layout(height=800)
-        tabs["Network"] = [network]
+    if case is not None and has_voltages:
+        tabs["Network"] = lambda: _network_figures(result)
     if _is_multi_step(result.voltages):
-        tabs["Timeseries"] = [plot.plot_system_timeseries(result)]
-    if _has_rows(result.voltages):
-        tabs["Voltages"] = [result.plot_voltages()]
-    if has_flows:
-        tabs["Power Flows"] = [result.plot_power_flows()]
+        tabs["Timeseries"] = lambda: [result.plot_system_timeseries()]
+    if has_voltages and case is not None:
+        tabs["Voltages"] = lambda: [result.plot_voltage_vs_distance()]
+    elif has_voltages:  # without a case there is no topology to measure distance
+        tabs["Voltages"] = lambda: [result.plot_voltages()]
+    if has_flows and case is not None:
+        tabs["Power Flows"] = lambda: [
+            *_flow_profile_figures(result),
+            result.plot_power_flows(),
+        ]
+    elif has_flows:
+        tabs["Power Flows"] = lambda: [result.plot_power_flows()]
     if _has_rows(result.active_power_generation) and _has_rows(
         result.reactive_power_generation
     ):
-        tabs["Generators"] = [result.plot_gens()]
+        tabs["Generators"] = lambda: [result.plot_gens()]
     if _has_rows(result.battery_active_power) and _has_rows(result.soc):
-        tabs["Batteries"] = [result.plot_batteries()]
+        tabs["Batteries"] = lambda: [result.plot_batteries()]
     if case is not None and _has_rows(case.schedules):
-        tabs["Schedules"] = [case.plot_schedules()]
-    if case is not None and _has_rows(result.voltages):
-        profiles = [result.plot_voltage_vs_distance()]
-        if has_flows:
-            for power_type in ("active", "reactive"):
-                profiles.append(
-                    result.plot_line_flow_vs_distance(
-                        power_type=power_type,
-                        title=f"{power_type.capitalize()} Line Flow vs Distance from Source",
-                    )
-                )
-        tabs["Profiles"] = profiles
+        tabs["Schedules"] = lambda: [case.plot_schedules()]
     return tabs
+
+
+def build_report_figures(result: PowerFlowResult) -> dict[str, list[go.Figure]]:
+    """Return ``{tab title: figures}`` for every plot the result has data for."""
+    return {name: build() for name, build in report_tabs(result).items()}
 
 
 def _voltage_range(v: pd.DataFrame | None) -> str:
@@ -77,15 +99,14 @@ def _voltage_range(v: pd.DataFrame | None) -> str:
 
 
 def _case_label(result: PowerFlowResult) -> str | None:
-    """``result.case_name``, else the case's source folder/file name."""
+    """``result.case_name``, else the case's name."""
     if result.case_name:
         return result.case_name
-    source = getattr(result.case, "_source_path", None)
-    return Path(source).name if source else None
+    return result.case.name if result.case is not None else None
 
 
-def _summary_rows(result: PowerFlowResult) -> list[tuple[str, str]]:
-    """Label/value pairs shown in the report header."""
+def summary_rows(result: PowerFlowResult) -> list[tuple[str, str]]:
+    """Label/value pairs describing the run (solver, status, objective, ...)."""
     v = result.voltages
     n_steps = v["t"].nunique() if v is not None and "t" in v.columns else 1
     rows = [
@@ -107,9 +128,17 @@ def _summary_rows(result: PowerFlowResult) -> list[tuple[str, str]]:
 def _summary_table(result: PowerFlowResult) -> str:
     rows = "".join(
         f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
-        for label, value in _summary_rows(result)
+        for label, value in summary_rows(result)
     )
     return f'<table class="summary"><caption>Run</caption>{rows}</table>'
+
+
+class TotalsTable(NamedTuple):
+    """Formatted system totals: ``rows`` are ``[label, unit, *values]``."""
+
+    caption: str
+    header: list[str]
+    rows: list[list[str]]
 
 
 # Display order and labels for PowerFlowResult.system_totals() columns.
@@ -128,7 +157,7 @@ _TOTAL_LABELS = {
 }
 
 
-def _case_s_base(case) -> float | None:
+def case_s_base(case) -> float | None:
     """The single ``s_base`` (VA) used across the case tables, else None."""
     if case is None:
         return None
@@ -139,12 +168,16 @@ def _case_s_base(case) -> float | None:
     return values.pop() if len(values) == 1 else None
 
 
-def _totals_table(result: PowerFlowResult) -> str:
-    """System totals in kW/kvar when the case has one s_base, otherwise p.u."""
+def totals_table(result: PowerFlowResult) -> TotalsTable | None:
+    """System totals in kW/kvar when the case has one s_base, otherwise p.u.
+
+    Single-step results get one ``Value`` column; multi-step results get
+    ``Min``/``Mean``/``Max`` over time steps. Returns None without totals.
+    """
     totals = result.system_totals()
     if totals.empty:
-        return ""
-    s_base = _case_s_base(result.case)
+        return None
+    s_base = case_s_base(result.case)
     if s_base is not None:
         scale, decimals, number_format = s_base / 1e3, 1, "{:,.1f}"
         units = {"p": "kW", "q": "kvar"}
@@ -159,23 +192,37 @@ def _totals_table(result: PowerFlowResult) -> str:
     else:
         stats = {"Min": totals.min(), "Mean": totals.mean(), "Max": totals.max()}
 
-    header = "<tr><th>Quantity</th><th>Unit</th>"
-    header += "".join(f'<th class="num">{name}</th>' for name in stats) + "</tr>"
     rows = []
     for column, label in _TOTAL_LABELS.items():
         if column not in totals.columns:
             continue
-        # Adding 0.0 after rounding turns -0.0 into 0.0.
-        cells = "".join(
-            f'<td class="num">'
-            f"{number_format.format(round(values[column] * scale, decimals) + 0.0)}</td>"
-            for values in stats.values()
-        )
         unit = units[column.rsplit("_", 1)[1]]
-        rows.append(f"<tr><th>{label}</th><td>{unit}</td>{cells}</tr>")
+        # Adding 0.0 after rounding turns -0.0 into 0.0.
+        values = [
+            number_format.format(round(stat[column] * scale, decimals) + 0.0)
+            for stat in stats.values()
+        ]
+        rows.append([label, unit, *values])
+    return TotalsTable(caption, ["Quantity", "Unit", *stats], rows)
+
+
+def _totals_table_html(result: PowerFlowResult) -> str:
+    table = totals_table(result)
+    if table is None:
+        return ""
+    header = "".join(
+        f'<th class="num">{html.escape(name)}</th>' if i > 1 else f"<th>{name}</th>"
+        for i, name in enumerate(table.header)
+    )
+    rows = "".join(
+        f"<tr><th>{html.escape(label)}</th><td>{unit}</td>"
+        + "".join(f'<td class="num">{v}</td>' for v in values)
+        + "</tr>"
+        for label, unit, *values in table.rows
+    )
     return (
-        f'<table class="summary totals"><caption>{html.escape(caption)}</caption>'
-        f"{header}{''.join(rows)}</table>"
+        f'<table class="summary totals"><caption>{html.escape(table.caption)}'
+        f"</caption><tr>{header}</tr>{rows}</table>"
     )
 
 
@@ -269,7 +316,7 @@ def render_report_html(
 <body>
 <header>
 <h1>{html.escape(title)}</h1>
-<div class="tables">{_summary_table(result)}{_totals_table(result)}</div>
+<div class="tables">{_summary_table(result)}{_totals_table_html(result)}</div>
 </header>
 <nav>{"".join(buttons)}</nav>
 {"".join(sections)}
@@ -306,4 +353,12 @@ def write_report(
     return path
 
 
-__all__ = ["build_report_figures", "render_report_html", "write_report"]
+__all__ = [
+    "TotalsTable",
+    "build_report_figures",
+    "render_report_html",
+    "report_tabs",
+    "summary_rows",
+    "totals_table",
+    "write_report",
+]

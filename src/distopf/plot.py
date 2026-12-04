@@ -81,8 +81,18 @@ def plot_schedules(schedules: pd.DataFrame) -> go.Figure:
 
     df_melted = df.melt(id_vars="time")
 
+    # Plotly requires spacing < 1 / (rows - 1); shrink it and grow the figure
+    # so cases with many schedule columns still get readable rows.
+    n_rows = len(variables)
+    row_spacing = min(0.03, 0.3 / max(n_rows - 1, 1))
     fig = px.line(
-        df_melted, x="time", y="value", facet_row="variable", color="variable"
+        df_melted,
+        x="time",
+        y="value",
+        facet_row="variable",
+        color="variable",
+        facet_row_spacing=row_spacing,
+        height=max(450, 110 * n_rows),
     )
 
     # Hide legend and remove facet annotations
@@ -436,6 +446,10 @@ def plot_gens(p_gens: pd.DataFrame, q_gens: pd.DataFrame, t=None) -> go.Figure:
 
     p_gens = p_gens.copy()
     q_gens = q_gens.copy()
+    # Names must be categories: numeric names (e.g. from FBS) would put the
+    # bars on a continuous axis where each is one unit wide and nearly invisible.
+    p_gens["name"] = p_gens["name"].astype(str)
+    q_gens["name"] = q_gens["name"].astype(str)
 
     # Check if we should create animation
     animate = t is None and "t" in p_gens.columns and len(p_gens.t.unique()) > 1
@@ -1373,6 +1387,7 @@ def plot_network(
     show_phases: str = "abc",
     show_reactive_power: bool = False,
     t: Optional[int] = None,
+    line_width: Optional[str] = None,
 ) -> go.Figure:
     """
     Plot the distribution network showing voltage and power results.
@@ -1392,6 +1407,10 @@ def plot_network(
     v_max : (default=1.05) Used for scaling node colors.
     show_phases : (default="abc") valid options: "a", "b", "c", or "abc"
     show_reactive_power : (default=False) If True, show reactive power flows instead of active power flows.
+    line_width : (default=None) Branch quantity drawn as line width: "p" or "q"
+        (power flow), or, when ``result`` has currents, "i" (current magnitude),
+        "i2r" or "i2x" (series losses I^H R I, I^H X I). None follows
+        ``show_reactive_power``.
 
     Returns
     -------
@@ -1444,6 +1463,23 @@ def plot_network(
     edge_scale = 10
     edge_min = 1
 
+    width_quantity = line_width or ("q" if show_reactive_power else "p")
+    if width_quantity not in LINE_WIDTH_LABELS:
+        raise ValueError(f"line_width must be one of {list(LINE_WIDTH_LABELS)}.")
+    width_values = None
+    if width_quantity in CURRENT_LINE_WIDTHS:
+        if result is None or result.currents is None:
+            raise ValueError(
+                f"line_width={width_quantity!r} needs a result with currents."
+            )
+        width_values = branch_current_values(
+            model.branch_data,
+            result.currents,
+            result.current_angles,
+            width_quantity,
+            phase_list,
+        )
+
     # Compute global max power flow magnitude for consistent line thickness across frames
     _phase_cols = [
         c
@@ -1481,6 +1517,7 @@ def plot_network(
         p_max=_global_p_max,
         q_max=_global_q_max,
     )
+    _set_line_width(branch_data, width_quantity, width_values, t, edge_scale, edge_min)
     gen_data = _process_gen_data(gen_data, p_gen, q_gen, t)
     bat_data = _process_bat_data(bat_data, p_bat, soc, t)
 
@@ -1498,7 +1535,7 @@ def plot_network(
     node_trace.text = _make_hover_text(
         branch_data, bus_data, cap_data, gen_data, bat_data
     )
-    title = _make_title(show_phases, show_reactive_power)
+    title = _make_title(show_phases, show_reactive_power, width_quantity)
 
     fig = go.Figure(
         data=[
@@ -1537,6 +1574,9 @@ def plot_network(
                 t_step,
                 p_max=_global_p_max,
                 q_max=_global_q_max,
+            )
+            _set_line_width(
+                _brd, width_quantity, width_values, t_step, edge_scale, edge_min
             )
             _gd = _process_gen_data(model.gen_data.copy(), p_gen, q_gen, t_step)
             _btd = _process_bat_data(
@@ -1603,6 +1643,97 @@ def plot_network(
     )
 
     return fig
+
+
+LINE_WIDTH_LABELS = {
+    "p": "<i>active</i> power flow",
+    "q": "<i>reactive</i> power flow",
+    "i": "current magnitude",
+    "i2r": "I²R loss",
+    "i2x": "I²X loss",
+}
+CURRENT_LINE_WIDTHS = ("i", "i2r", "i2x")
+
+
+def branch_current_values(
+    branch_data: pd.DataFrame,
+    currents: pd.DataFrame,
+    current_angles: Optional[pd.DataFrame],
+    quantity: str,
+    phases: list[str],
+) -> pd.DataFrame:
+    """Per-branch current magnitude or series loss, summed over ``phases``.
+
+    Parameters
+    ----------
+    branch_data : pd.DataFrame
+        Case branch table with ``fb``, ``tb`` and ``r_aa``...``x_cc`` (p.u.).
+    currents, current_angles : pd.DataFrame
+        Result tables (``fb``, ``tb``, ``t``, phase columns): magnitudes in p.u.
+        and angles in degrees. Without angles, losses use only the self
+        impedance terms ``|I_k|^2 Z_kk``.
+    quantity : {"i", "i2r", "i2x"}
+        ``"i"`` = sum of phase magnitudes; ``"i2r"``/``"i2x"`` = phase k's share
+        ``sum_j z_kj Re(conj(I_k) I_j)`` of ``I^H R I`` / ``I^H X I``.
+    phases : list of str
+        Phases to include (any of a, b, c; s1/s2 count for ``"i"`` only).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``tb``, ``t``, ``value``.
+    """
+    mags = currents if "t" in currents else currents.assign(t=0)
+    keys = ["fb", "tb", "t"]
+    if quantity == "i":
+        columns = [ph for ph in phases + ["s1", "s2"] if ph in mags]
+        values = mags[columns].fillna(0).sum(axis=1)
+        return pd.DataFrame({"tb": mags.tb, "t": mags.t, "value": values.to_numpy()})
+
+    abc = [ph for ph in ("a", "b", "c") if ph in mags]
+    data = mags[keys + abc].merge(branch_data, on=["fb", "tb"], how="left")
+    current = {ph: data[ph].fillna(0).to_numpy(dtype=float) for ph in abc}
+    use_angles = current_angles is not None
+    if current_angles is not None:
+        angles = current_angles if "t" in current_angles else current_angles.assign(t=0)
+        angle_data = data[keys].merge(angles[keys + abc], on=keys, how="left")
+        for ph in abc:
+            radians = np.deg2rad(angle_data[ph].fillna(0).to_numpy(dtype=float))
+            current[ph] = current[ph] * np.exp(1j * radians)
+
+    prefix = "r" if quantity == "i2r" else "x"
+    total = np.zeros(len(data))
+    for k in (ph for ph in phases if ph in abc):
+        for j in abc if use_angles else [k]:
+            column = f"{prefix}_{''.join(sorted(k + j))}"
+            z = data[column].fillna(0).to_numpy(dtype=float)
+            total += z * np.real(np.conj(current[k]) * current[j])
+    return pd.DataFrame({"tb": data.tb, "t": data.t, "value": total})
+
+
+def _set_line_width(branch_data, quantity, width_values, t, edge_scale, edge_min):
+    """Store the normalized line width for ``quantity`` in ``branch_data.w_norm``.
+
+    Current-based widths are scaled by the maximum over all time steps so a
+    time slider keeps one scale.
+    """
+    if quantity in ("p", "q"):
+        branch_data["w_norm"] = branch_data[f"{quantity}_norm"]
+        return
+    if width_values is None:
+        raise ValueError(f"line_width={quantity!r} needs per-branch current values.")
+    values = width_values
+    if t is None and "t" in values:
+        t = values.t.min()
+    if t is not None:
+        values = values.loc[values.t == t]
+    by_tb = values.groupby("tb")["value"].sum()
+    magnitude = branch_data.tb.map(by_tb).fillna(0).abs()
+    peak = float(width_values["value"].abs().max())
+    if peak > 0:
+        branch_data["w_norm"] = magnitude.to_numpy() / peak * edge_scale + edge_min
+    else:
+        branch_data["w_norm"] = edge_min
 
 
 def _get_animation_times(*dfs) -> list:
@@ -1884,7 +2015,7 @@ def _make_reverse_flow_marker_trace(branch_data, node_size, show_reactive_power)
             ),
             showlegend=True,
             name="Reverse Power Flow",
-            hoverinfo="none",
+            hoverinfo="skip",
         )
     return reverse_flow_markers_trace
 
@@ -1902,10 +2033,10 @@ def _make_edge_traces(branch_data, show_phases, show_reactive_power, max_width):
     rounded to whole pixels. The set of traces is fixed (empty groups are kept)
     so every animation frame has the same traces as the base figure.
     """
-    if show_reactive_power:
-        width, direction = branch_data.q_norm, branch_data.q_direction
-    else:
-        width, direction = branch_data.p_norm, branch_data.p_direction
+    width = branch_data.w_norm  # set by _set_line_width
+    direction = (
+        branch_data.q_direction if show_reactive_power else branch_data.p_direction
+    )
     width_level = np.round(width.to_numpy()).clip(1, max_width)
     reverse = direction.to_numpy() < 0
     dotted = np.zeros(len(branch_data), dtype=bool)
@@ -1930,7 +2061,7 @@ def _make_edge_traces(branch_data, show_phases, show_reactive_power, max_width):
                         mode="lines",
                         line=dict(color=color, width=level, dash=dash),
                         showlegend=False,
-                        hoverinfo="none",
+                        hoverinfo="skip",
                     )
                 )
     return edge_traces
@@ -2084,7 +2215,7 @@ def _make_hover_text(branch_data, bus_data, cap_data, gen_data, bat_data=None):
     return text
 
 
-def _make_title(show_phases, show_reactive_power):
+def _make_title(show_phases, show_reactive_power, width_quantity=None):
     title = "<b>Network Plot (P.U.)</b>"
     # if _v is not None:
     title = title + "<br>Node color: "
@@ -2098,10 +2229,8 @@ def _make_title(show_phases, show_reactive_power):
         title = title + " Total"
     else:
         title = title + f" Phase-{show_phases.upper()}"
-    if show_reactive_power:
-        title = title + " <i>reactive</i> power flow"
-    else:
-        title = title + " <i>active</i> power flow"
+    width_quantity = width_quantity or ("q" if show_reactive_power else "p")
+    title = title + " " + LINE_WIDTH_LABELS[width_quantity]
     title = title + " (reverse flow in red)."
     return title
 
@@ -2124,7 +2253,7 @@ def _make_asset_markers(bus_data, cap_data, gen_data, bat_data, node_size):
         ),
         showlegend=True,
         name="Substation",
-        hoverinfo="none",
+        hoverinfo="skip",
     )
     # Add generator markers
     gen_buses = bus_data.loc[bus_data.id.isin(gen_data.id), :]
@@ -2141,7 +2270,7 @@ def _make_asset_markers(bus_data, cap_data, gen_data, bat_data, node_size):
         ),
         showlegend=True,
         name="Generators",
-        hoverinfo="none",
+        hoverinfo="skip",
     )
     # Add battery markers
     if bat_data is not None and len(bat_data) > 0:
@@ -2159,7 +2288,7 @@ def _make_asset_markers(bus_data, cap_data, gen_data, bat_data, node_size):
             ),
             showlegend=True,
             name="Batteries",
-            hoverinfo="none",
+            hoverinfo="skip",
         )
     else:
         bat_trace = go.Scatter(
@@ -2167,7 +2296,7 @@ def _make_asset_markers(bus_data, cap_data, gen_data, bat_data, node_size):
             y=[],
             mode="markers",
             showlegend=False,
-            hoverinfo="none",
+            hoverinfo="skip",
         )
     # Add capacitor markers
     cap_buses = bus_data.loc[bus_data.id.isin(cap_data.id), :]
@@ -2184,7 +2313,7 @@ def _make_asset_markers(bus_data, cap_data, gen_data, bat_data, node_size):
         ),
         showlegend=True,
         name="Capacitors",
-        hoverinfo="none",
+        hoverinfo="skip",
     )
     return cap_trace, gen_trace, bat_trace, substation_trace
 
@@ -2210,8 +2339,10 @@ def _make_node_trace(bus_data, node_size, v_max, v_min):
             line_color="black",
         ),
         showlegend=False,
+        name="Buses",
+        customdata=bus_data["id"],  # lets click handlers identify the bus
         text=bus_data["name"],
-        hovertemplate="%{text}",
+        hovertemplate="%{text}<extra></extra>",
         hoverlabel=dict(font=dict(family="Monospace")),
         textposition="top center",
     )

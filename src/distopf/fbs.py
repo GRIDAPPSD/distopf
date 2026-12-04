@@ -963,6 +963,7 @@ class FBS:
         out: dict[str, Optional[pd.DataFrame]] = {}
 
         gen = case.gen_data
+        bus_names = dict(zip(case.bus_data["id"], case.bus_data["name"].astype(str)))
         empty_cols = ["id", "name", "t", "a", "b", "c", "s1", "s2"]
         for prefix, label, per_step in (
             ("p", "active_power_generation", self._gen_p_t),
@@ -975,10 +976,11 @@ class FBS:
             if gen is None or not len(gen) or not present:
                 out[label] = pd.DataFrame(columns=empty_cols)
                 continue
-            lead = ["id"] + (["name"] if "name" in gen.columns else [])
-            template = gen[lead + present].rename(
+            template = gen[["id"] + present].rename(
                 columns={f"{prefix}_{p}": p for p in _PHASES}
             )
+            # Like the OPF results: ``name`` is the name of the generator's bus.
+            template.insert(1, "name", template["id"].map(bus_names))
             template.insert(2, "t", 0)
             frames = []
             for ti, t in enumerate(times):
