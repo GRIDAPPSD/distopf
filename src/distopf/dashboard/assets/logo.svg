@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 106" width="580" height="106">
+  <defs>
+    <style>
+      .wm {
+        fill: #0F172A;
+        font-family: ui-monospace, 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Fira Code', 'IBM Plex Mono', 'Menlo', 'Consolas', monospace;
+        font-size: 96px;
+        font-weight: 500;
+        letter-spacing: 2px;
+      }
+      .v0 { stroke: #0F172A; stroke-width: 10; stroke-linecap: butt; }
+      .v1 { stroke: #475569; stroke-width: 10; stroke-linecap: butt; }
+      .v2 { stroke: #94A3B8; stroke-width: 10; stroke-linecap: butt; }
+      .v3 { stroke: #CBD5E1; stroke-width: 10; stroke-linecap: butt; }
+      .vl { stroke: #65A30D; stroke-width: 10; stroke-linecap: butt; }
+    </style>
+  </defs>
+  <!-- Row 1 -->
+  <line class="v3" x1="-12" y1="0" x2="12" y2="0" transform="translate(16, 26) rotate(28)" />
+  <line class="v2" x1="-12" y1="0" x2="12" y2="0" transform="translate(54, 26) rotate(39)" />
+  <line class="v1" x1="-12" y1="0" x2="12" y2="0" transform="translate(92, 26) rotate(57)" />
+  <!-- Row 2 -->
+  <line class="v2" x1="-12" y1="0" x2="12" y2="0" transform="translate(16, 56) rotate(15)" />
+  <line class="v1" x1="-12" y1="0" x2="12" y2="0" transform="translate(54, 56) rotate(22)" />
+  <line class="v0" x1="-12" y1="0" x2="12" y2="0" transform="translate(92, 56) rotate(38)" />
+  <!-- Row 3 -->
+  <line class="v1" x1="4"  y1="86" x2="28"  y2="86" />
+  <line class="v0" x1="42" y1="86" x2="66"  y2="86" />
+  <line class="vl" x1="80" y1="86" x2="124" y2="86" />
+  <!-- Wordmark -->
+  <text class="wm" x="150" y="91">DistOPF</text>
+</svg>

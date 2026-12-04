@@ -12,7 +12,7 @@ import pandas as pd
 from dataclasses import dataclass, asdict
 from typing import Optional, Dict, Any
 from datetime import datetime
-from distopf.results import PowerFlowResult
+from distopf.results import PHASE_COLUMNS, PowerFlowResult
 
 
 def compare_voltage_results(
@@ -144,57 +144,151 @@ def compare_voltage_tables(
 
 def compute_voltage_deltas(v1: pd.DataFrame, v2: pd.DataFrame) -> Dict[str, Any]:
     """
-    Compute voltage delta statistics between two voltage DataFrames.
+    Compute ``|V1 - V2|`` statistics between two voltage DataFrames.
+
+    Rows are matched on ``id`` and, when both tables have it, ``t``, so
+    multi-step results and differently ordered tables compare correctly. Only
+    keys and phases present in both tables are compared.
 
     Parameters
     ----------
     v1, v2 : pd.DataFrame
-        Voltage DataFrames with columns ['id', 'a', 'b', 'c'] (at minimum).
-        Must be sorted by 'id' and have the same shape.
+        Voltage tables with ``id``, optional ``t``, and phase columns.
 
     Returns
     -------
     dict
-        Dictionary with keys:
-        - 'max': max |V1 - V2| across all buses/phases
-        - 'mean': mean |V1 - V2|
-        - 'std': std of |V1 - V2|
-        - 'per_phase': dict with stats per phase (a, b, c)
+        ``max``, ``mean`` and ``std`` of ``|V1 - V2|`` over all matched buses,
+        phases and time steps, and ``per_phase`` with the same per phase.
+
+    Raises
+    ------
+    ValueError
+        If the tables share no phase columns or no bus/time keys.
     """
-    # Sort both by id to ensure alignment
-    v1_sorted = v1.sort_values("id").reset_index(drop=True)
-    v2_sorted = v2.sort_values("id").reset_index(drop=True)
+    keys = ["id", "t"] if "t" in v1.columns and "t" in v2.columns else ["id"]
+    phases = [p for p in PHASE_COLUMNS if p in v1.columns and p in v2.columns]
+    if not phases:
+        raise ValueError("Voltage tables share no phase columns")
+    merged = v1[keys + phases].merge(v2[keys + phases], on=keys, suffixes=("_1", "_2"))
+    if merged.empty:
+        raise ValueError(f"Voltage tables share no {'/'.join(keys)} keys")
 
-    # Extract phase columns
-    phases = ["a", "b", "c"]
-    available_phases = [
-        p for p in phases if p in v1_sorted.columns and p in v2_sorted.columns
-    ]
-
-    if not available_phases:
-        raise ValueError("No phase columns (a, b, c) found in voltage DataFrames")
-
-    # Compute deltas
-    deltas = []
     per_phase = {}
-
-    for phase in available_phases:
-        phase_delta = (v1_sorted[phase] - v2_sorted[phase]).abs()
-        deltas.append(phase_delta)
+    deltas = []
+    for phase in phases:
+        delta = (merged[f"{phase}_1"] - merged[f"{phase}_2"]).abs().dropna()
+        if delta.empty:
+            continue
+        deltas.append(delta)
         per_phase[phase] = {
-            "max": float(phase_delta.max()),
-            "mean": float(phase_delta.mean()),
-            "std": float(phase_delta.std()),
+            "max": float(delta.max()),
+            "mean": float(delta.mean()),
+            "std": float(delta.std()),
         }
-
+    if not deltas:
+        raise ValueError("Voltage tables share no non-missing voltages")
     all_deltas = pd.concat(deltas, ignore_index=True)
-
     return {
         "max": float(all_deltas.max()),
         "mean": float(all_deltas.mean()),
         "std": float(all_deltas.std()),
         "per_phase": per_phase,
     }
+
+
+def same_network(case_a: Any, case_b: Any) -> bool:
+    """True when two cases have the same bus ids and branch endpoints, so their
+    per-bus results line up."""
+    if case_a is None or case_b is None:
+        return False
+    a_bus, b_bus = case_a.bus_data, case_b.bus_data
+    a_branch, b_branch = case_a.branch_data, case_b.branch_data
+    if len(a_bus) != len(b_bus) or len(a_branch) != len(b_branch):
+        return False
+    return (
+        a_bus.id.tolist() == b_bus.id.tolist()
+        and a_branch.fb.tolist() == b_branch.fb.tolist()
+        and a_branch.tb.tolist() == b_branch.tb.tolist()
+    )
+
+
+def split_by_network(
+    runs: Dict[str, PowerFlowResult], reference: str
+) -> tuple[Dict[str, PowerFlowResult], list[str]]:
+    """``(runs on runs[reference]'s network, labels of the other runs)``.
+
+    The reference run is always in the first group.
+    """
+    reference_case = runs[reference].case
+    same = {
+        label: result
+        for label, result in runs.items()
+        if label == reference or same_network(result.case, reference_case)
+    }
+    return same, [label for label in runs if label not in same]
+
+
+def _mean_slack(result: PowerFlowResult) -> Dict[str, float]:
+    totals = result.system_totals()
+    return {c: float(totals[c].mean()) for c in ("slack_p", "slack_q") if c in totals}
+
+
+def compare_runs(runs: Dict[str, PowerFlowResult], baseline: str) -> pd.DataFrame:
+    """Differences of each run from ``runs[baseline]``.
+
+    Parameters
+    ----------
+    runs : dict of str to PowerFlowResult
+        Labelled results; ``baseline`` must be one of the labels.
+    baseline : str
+        Label of the reference run.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per run label (the baseline row is all NaN) with columns
+        ``max_abs_dv`` and ``mean_abs_dv`` (p.u., over buses, phases and time
+        steps; NaN when the run is on a different network), and
+        ``slack_p_delta``, ``slack_q_delta`` (mean slack bus power minus the
+        baseline's, p.u.) with ``slack_p_delta_pct``, ``slack_q_delta_pct``
+        (percent of the baseline's absolute value).
+    """
+    if baseline not in runs:
+        raise ValueError(f"Baseline {baseline!r} is not one of {list(runs)}")
+    base = runs[baseline]
+    base_slack = _mean_slack(base)
+    columns = [
+        "max_abs_dv",
+        "mean_abs_dv",
+        "slack_p_delta",
+        "slack_p_delta_pct",
+        "slack_q_delta",
+        "slack_q_delta_pct",
+    ]
+    rows = {}
+    for label, result in runs.items():
+        row = dict.fromkeys(columns, float("nan"))
+        if label != baseline:
+            if (
+                same_network(result.case, base.case)
+                and result.voltages is not None
+                and base.voltages is not None
+            ):
+                deltas = compute_voltage_deltas(base.voltages, result.voltages)
+                row["max_abs_dv"], row["mean_abs_dv"] = deltas["max"], deltas["mean"]
+            slack = _mean_slack(result)
+            for part in ("p", "q"):
+                column = f"slack_{part}"
+                if column in slack and column in base_slack:
+                    delta = slack[column] - base_slack[column]
+                    row[f"{column}_delta"] = delta
+                    if abs(base_slack[column]) > 0:
+                        row[f"{column}_delta_pct"] = (
+                            100 * delta / abs(base_slack[column])
+                        )
+        rows[label] = row
+    return pd.DataFrame.from_dict(rows, orient="index", columns=columns)
 
 
 def compare_results(
@@ -212,6 +306,11 @@ def compare_results(
     -------
     ComparisonResult
         Comparison statistics and status.
+
+    Raises
+    ------
+    ValueError
+        If both converged but their voltage tables cannot be aligned.
     """
     both_success = result_1.converged and result_2.converged
 
@@ -223,14 +322,11 @@ def compare_results(
     objective_delta_pct = None
 
     if both_success and result_1.voltages is not None and result_2.voltages is not None:
-        try:
-            delta_stats = compute_voltage_deltas(result_1.voltages, result_2.voltages)
-            voltage_delta_max = delta_stats["max"]
-            voltage_delta_mean = delta_stats["mean"]
-            voltage_delta_std = delta_stats["std"]
-            voltage_delta_per_phase = delta_stats["per_phase"]
-        except Exception as e:
-            print(f"Warning: Could not compute voltage deltas: {e}")
+        delta_stats = compute_voltage_deltas(result_1.voltages, result_2.voltages)
+        voltage_delta_max = delta_stats["max"]
+        voltage_delta_mean = delta_stats["mean"]
+        voltage_delta_std = delta_stats["std"]
+        voltage_delta_per_phase = delta_stats["per_phase"]
 
     if (
         both_success
