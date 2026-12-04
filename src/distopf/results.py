@@ -24,6 +24,20 @@ _FIELD_ALIASES = {
     "q_bats": "battery_reactive_power",
 }
 
+_PHASE_COLUMNS = ["a", "b", "c", "s1", "s2"]
+# Bus types that inject power from outside the network (same set plot_network marks).
+_SOURCE_BUS_TYPES = ["SWING", "SWING_FREE", "IN"]
+
+
+def _total_by_t(df: Optional[pd.DataFrame]) -> Optional[pd.Series]:
+    """Sum a wide result table over all rows and phase/value columns, per time step."""
+    if df is None or len(df) == 0:
+        return None
+    columns = [c for c in _PHASE_COLUMNS + ["value"] if c in df.columns]
+    if "t" not in df.columns:
+        df = df.assign(t=0)
+    return df.groupby("t")[columns].sum().sum(axis=1)
+
 
 @dataclass
 class PowerFlowResult:
@@ -310,6 +324,54 @@ class PowerFlowResult:
 
         return "\n".join(lines)
 
+    def system_totals(self) -> pd.DataFrame:
+        """Total active and reactive power per time step, in p.u.
+
+        Columns (only those with data are included):
+        ``slack_p``/``slack_q`` (power leaving the slack bus; needs ``case``),
+        ``load_p``/``load_q``, ``generation_p``/``generation_q``,
+        ``capacitor_q``, ``battery_p``/``battery_q`` (positive = discharging),
+        and ``loss_p``/``loss_q`` (all injections minus load; needs the slack).
+
+        Returns
+        -------
+        pd.DataFrame
+            Indexed by time step ``t``.
+        """
+        totals = {}
+        if self.case is not None:
+            bus_data = self.case.bus_data
+            source_ids = bus_data.loc[bus_data.bus_type.isin(_SOURCE_BUS_TYPES), "id"]
+            for col, flows in (
+                ("slack_p", self.active_power_flows),
+                ("slack_q", self.reactive_power_flows),
+            ):
+                if flows is not None:
+                    totals[col] = _total_by_t(flows.loc[flows.fb.isin(source_ids)])
+        for col, df in (
+            ("load_p", self.active_power_loads),
+            ("load_q", self.reactive_power_loads),
+            ("generation_p", self.active_power_generation),
+            ("generation_q", self.reactive_power_generation),
+            ("capacitor_q", self.capacitor_reactive_power),
+            ("battery_p", self.battery_active_power),
+            ("battery_q", self.battery_reactive_power),
+        ):
+            totals[col] = _total_by_t(df)
+        frame = pd.DataFrame({k: v for k, v in totals.items() if v is not None})
+        frame.index.name = "t"
+
+        for part in ("p", "q"):
+            slack, load = f"slack_{part}", f"load_{part}"
+            if slack in frame and load in frame:
+                injections = [
+                    c for c in frame.columns if c.endswith(f"_{part}") and c != load
+                ]
+                frame[f"loss_{part}"] = frame[injections].fillna(0).sum(axis=1) - frame[
+                    load
+                ].fillna(0)
+        return frame
+
     # -------------------------------------------------------------------------
     # Plotting methods (delegate to plot module)
     # -------------------------------------------------------------------------
@@ -478,6 +540,41 @@ class PowerFlowResult:
             include_secondary_phases=include_secondary_phases,
             t=t,
             power_type=power_type.lower(),
+        )
+
+    def plot_system_timeseries(self):
+        """Plot voltage envelope and substation power over time."""
+        from distopf.plot import plot_system_timeseries
+
+        return plot_system_timeseries(self)
+
+    def report(
+        self,
+        path: Path | str = "distopf_report.html",
+        include_plotlyjs: bool | str = True,
+        open_browser: bool = False,
+    ) -> Path:
+        """Write a self-contained, tabbed HTML report of all available plots.
+
+        Parameters
+        ----------
+        path : Path or str, optional
+            Output HTML file. Default: "distopf_report.html"
+        include_plotlyjs : bool or str, optional
+            True (default) embeds plotly.js so the file works offline; "cdn"
+            keeps the file small but needs internet access to render.
+        open_browser : bool, optional
+            Open the report in the default web browser. Default: False
+
+        Returns
+        -------
+        Path
+            Path of the written report.
+        """
+        from distopf.report import write_report
+
+        return write_report(
+            self, path, include_plotlyjs=include_plotlyjs, open_browser=open_browser
         )
 
 

@@ -839,6 +839,76 @@ def plot_batteries(p: pd.DataFrame, soc: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def plot_system_timeseries(result: PowerFlowResult) -> go.Figure:
+    """Plot system-wide quantities over time.
+
+    Top row: minimum and maximum bus voltage per phase.
+    Bottom row: the system totals from ``PowerFlowResult.system_totals()``
+    (slack bus, load, generation, capacitor, battery, and loss power).
+
+    Parameters
+    ----------
+    result : PowerFlowResult
+        Result with a ``t`` column in its voltage table.
+
+    Returns
+    -------
+    fig : Plotly figure object
+    """
+    v = result.voltages
+    if v is None or "t" not in v.columns:
+        raise RuntimeError("Time-indexed voltage results are required.")
+    v = _remove_empty_triplex_phases(v)
+    phases = [ph for ph in _PHASE_ORDER if ph in v.columns]
+
+    totals = result.system_totals()
+    n_rows = 2 if len(totals.columns) > 0 else 1
+    fig = make_subplots(
+        rows=n_rows,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        subplot_titles=["Voltage envelope", "System totals"][:n_rows],
+    )
+
+    by_t = v.groupby("t")[phases]
+    colors = px.colors.qualitative.Plotly
+    for i, ph in enumerate(phases):
+        for stat, dash in (("max", "solid"), ("min", "dash")):
+            series = getattr(by_t, stat)()[ph]
+            fig.add_trace(
+                go.Scatter(
+                    x=series.index,
+                    y=series.to_numpy(),
+                    mode="lines+markers",
+                    name=f"V {stat} {ph.upper()}",
+                    line=dict(color=colors[i % len(colors)], dash=dash),
+                ),
+                row=1,
+                col=1,
+            )
+    fig.update_yaxes(title_text="Voltage (p.u.)", row=1, col=1)
+
+    if n_rows == 2:
+        for column in totals.columns:
+            quantity, part = column.rsplit("_", 1)
+            fig.add_trace(
+                go.Scatter(
+                    x=totals.index,
+                    y=totals[column].to_numpy(),
+                    mode="lines+markers",
+                    name=f"{quantity.capitalize()} {part.upper()}",
+                    line=dict(dash="solid" if part == "p" else "dot"),
+                ),
+                row=2,
+                col=1,
+            )
+        fig.update_yaxes(title_text="Power (p.u.)", row=2, col=1)
+
+    fig.update_xaxes(title_text="Time step", row=n_rows, col=1)
+    return fig
+
+
 def calculate_nodal_distances(case):
     """
     Calculate the distance (number of hops) from each bus to the source (swing) bus.
@@ -1418,7 +1488,10 @@ def plot_network(
     cap_trace, gen_trace, bat_trace, substation_trace = _make_asset_markers(
         bus_data, cap_data, gen_data, bat_data, node_size
     )
-    edge_traces = _make_edge_traces(branch_data, show_phases, show_reactive_power)
+    max_width = edge_min + edge_scale
+    edge_traces = _make_edge_traces(
+        branch_data, show_phases, show_reactive_power, max_width
+    )
     reverse_flow_markers_trace = _make_reverse_flow_marker_trace(
         branch_data, node_size, show_reactive_power
     )
@@ -1476,7 +1549,7 @@ def plot_network(
             _ct, _gt, _btt, _st = _make_asset_markers(
                 _bd, cap_data, _gd, _btd, node_size
             )
-            _ets = _make_edge_traces(_brd, show_phases, show_reactive_power)
+            _ets = _make_edge_traces(_brd, show_phases, show_reactive_power, max_width)
             _rfmt = _make_reverse_flow_marker_trace(
                 _brd, node_size, show_reactive_power
             )
@@ -1816,42 +1889,70 @@ def _make_reverse_flow_marker_trace(branch_data, node_size, show_reactive_power)
     return reverse_flow_markers_trace
 
 
-def _make_edge_traces(branch_data, show_phases, show_reactive_power):
+def _segments(x0, x1) -> np.ndarray:
+    """Interleave segment endpoints with NaN gaps: [x0, x1, nan, x0, x1, nan, ...]."""
+    gaps = np.full(len(x0), np.nan)
+    return np.column_stack([x0, x1, gaps]).ravel()
+
+
+def _make_edge_traces(branch_data, show_phases, show_reactive_power, max_width):
+    """Draw all edges as one line trace per (direction, dash, rounded width).
+
+    Plotly cannot vary width within a trace, so edges are grouped by width
+    rounded to whole pixels. The set of traces is fixed (empty groups are kept)
+    so every animation frame has the same traces as the base figure.
+    """
+    if show_reactive_power:
+        width, direction = branch_data.q_norm, branch_data.q_direction
+    else:
+        width, direction = branch_data.p_norm, branch_data.p_direction
+    width_level = np.round(width.to_numpy()).clip(1, max_width)
+    reverse = direction.to_numpy() < 0
+    dotted = np.zeros(len(branch_data), dtype=bool)
+    if show_phases.lower() != "abc":
+        has_phase = branch_data.phases.astype(str).str.lower().str.contains(show_phases)
+        dotted = ~has_phase.to_numpy()
+
     edge_traces = []
-    for _, edge in branch_data.iterrows():
-        x0, x1 = edge.x0, edge.x1
-        y0, y1 = edge.y0, edge.y1
-        dash = "solid"
-        linewidth = edge.p_norm
-        direction = edge.p_direction
-        if show_reactive_power:
-            linewidth = edge.q_norm
-            direction = edge.q_direction
-        if (
-            show_phases.lower() != "abc"
-            and show_phases.lower() not in edge.phases.lower()
-        ):
-            dash = "dot"
-        # if edge.type == "switch":
-        #     dash = "dash"
-        color = "darkblue"
-        if direction < 0:
-            color = "maroon"
-        edge_trace = go.Scatter(
-            x=[x0, x1],
-            y=[y0, y1],
-            mode="lines",
-            line=dict(color=color, width=linewidth, dash=dash),
-            showlegend=False,
-            hoverinfo="none",
-        )
-        edge_traces.append(edge_trace)
+    for is_reverse, color in ((False, "darkblue"), (True, "maroon")):
+        for is_dotted, dash in ((False, "solid"), (True, "dot")):
+            for level in range(1, max_width + 1):
+                mask = (
+                    (reverse == is_reverse)
+                    & (dotted == is_dotted)
+                    & (width_level == level)
+                )
+                group = branch_data.loc[mask]
+                edge_traces.append(
+                    go.Scatter(
+                        x=_segments(group.x0, group.x1),
+                        y=_segments(group.y0, group.y1),
+                        mode="lines",
+                        line=dict(color=color, width=level, dash=dash),
+                        showlegend=False,
+                        hoverinfo="none",
+                    )
+                )
     return edge_traces
 
 
+def _first_row_by(df, key):
+    """Map ``df[key]`` to the first row (as a dict) with that key."""
+    if df is None or len(df) == 0:
+        return {}
+    first = df.drop_duplicates(key)
+    return dict(zip(first[key], first.to_dict("records")))
+
+
 def _make_hover_text(branch_data, bus_data, cap_data, gen_data, bat_data=None):
+    # Dict lookups keep this linear in the number of buses.
+    cap_rows = _first_row_by(cap_data, "id")
+    gen_rows = _first_row_by(gen_data, "id")
+    bat_rows = _first_row_by(bat_data, "id")
+    edge_rows = _first_row_by(branch_data, "tb")
+    name_by_id = dict(zip(bus_data.id, bus_data.name))
     text = []
-    for i, bus_row in enumerate(bus_data.itertuples()):
+    for bus_row in bus_data.itertuples():
         raw_phases = bus_row.phases.lower()
 
         # Determine which phases to display for this bus
@@ -1914,21 +2015,15 @@ def _make_hover_text(branch_data, bus_data, cap_data, gen_data, bat_data=None):
         hover_text += _row("💡", "Q Load", ql_vals)
 
         # Capacitor (abc buses only)
-        if (
-            not is_triplex
-            and cap_data is not None
-            and bus_row.id in cap_data.id.to_numpy()
-        ):
-            q_cap = cap_data.loc[
-                cap_data.id == bus_row.id, ["q_a", "q_b", "q_c"]
-            ].to_numpy()[0]
+        if not is_triplex and bus_row.id in cap_rows:
+            cap_row = cap_rows[bus_row.id]
             hover_text += _row(
-                "🔃", "Q Cap", {"a": q_cap[0], "b": q_cap[1], "c": q_cap[2]}
+                "🔃", "Q Cap", {ph: cap_row[f"q_{ph}"] for ph in ("a", "b", "c")}
             )
 
         # Generator
-        if bus_row.id in gen_data.id.to_numpy():
-            gen_row = gen_data.loc[gen_data.id == bus_row.id].iloc[0]
+        if bus_row.id in gen_rows:
+            gen_row = gen_rows[bus_row.id]
             if is_triplex:
                 pg_vals = {
                     "s1": gen_row.get("p_s1", np.nan),
@@ -1953,12 +2048,8 @@ def _make_hover_text(branch_data, bus_data, cap_data, gen_data, bat_data=None):
             hover_text += _row("⚙️", "Q Gen", qg_vals)
 
         # Battery
-        if (
-            bat_data is not None
-            and len(bat_data) > 0
-            and bus_row.id in bat_data.id.to_numpy()
-        ):
-            bat_row = bat_data.loc[bat_data.id == bus_row.id].iloc[0]
+        if bus_row.id in bat_rows:
+            bat_row = bat_rows[bus_row.id]
             if is_triplex:
                 pb_vals = {
                     "s1": bat_row.get("s1_p", bat_row.get("p_s1", 0.0)),
@@ -1975,33 +2066,17 @@ def _make_hover_text(branch_data, bus_data, cap_data, gen_data, bat_data=None):
             hover_text += f"   SOC     {soc_val * 100:>7.1f}%<br>"
 
         # Branch flow
-        edge = branch_data.loc[branch_data.tb == bus_row.id, :]
-        if len(edge) > 0:
-            fb = edge.fb.to_numpy()[0]
-            from_name = bus_data.loc[bus_data.id == fb, "name"].to_numpy()[0]
-            if is_triplex:
-                ss1 = (
-                    edge.s_s1.to_numpy()[0]
-                    if "s_s1" in edge.columns
-                    else complex(np.nan, np.nan)
-                )
-                ss2 = (
-                    edge.s_s2.to_numpy()[0]
-                    if "s_s2" in edge.columns
-                    else complex(np.nan, np.nan)
-                )
-                pflow_vals = {"s1": np.real(ss1), "s2": np.real(ss2)}
-                qflow_vals = {"s1": np.imag(ss1), "s2": np.imag(ss2)}
-            else:
-                sa = edge.s_a.to_numpy()[0]
-                sb = edge.s_b.to_numpy()[0]
-                sc = edge.s_c.to_numpy()[0]
-                pflow_vals = {"a": np.real(sa), "b": np.real(sb), "c": np.real(sc)}
-                qflow_vals = {"a": np.imag(sa), "b": np.imag(sb), "c": np.imag(sc)}
+        if bus_row.id in edge_rows:
+            edge = edge_rows[bus_row.id]
+            from_name = name_by_id[edge["fb"]]
+            flow_phases = ["s1", "s2"] if is_triplex else ["a", "b", "c"]
+            flows = {
+                ph: edge.get(f"s_{ph}", complex(np.nan, np.nan)) for ph in flow_phases
+            }
+            pflow_vals = {ph: np.real(z) for ph, z in flows.items()}
+            qflow_vals = {ph: np.imag(z) for ph, z in flows.items()}
             hover_text += "<br>"
-            hover_text += (
-                f"<b>  {edge.type.to_numpy()[0]}: {from_name} → {bus_row.name}</b><br>"
-            )
+            hover_text += f"<b>  {edge['type']}: {from_name} → {bus_row.name}</b><br>"
             hover_text += _row("➡️", "P Flow", pflow_vals)
             hover_text += _row("➡️", "Q Flow", qflow_vals)
 

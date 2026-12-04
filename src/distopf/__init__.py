@@ -85,7 +85,9 @@ from distopf.plot import (
     plot_gens,
     plot_pq,
     plot_batteries,
+    plot_system_timeseries,
 )
+from distopf.report import write_report
 
 from distopf.wrappers.matrix_wrapper import create_model, auto_solve
 from distopf.fbs import fbs_solve, FBS
@@ -187,6 +189,8 @@ __all__ = [
     "plot_gens",
     "plot_pq",
     "plot_batteries",
+    "plot_system_timeseries",
+    "write_report",
     "CASES_DIR",
     "create_model",
     "auto_solve",
