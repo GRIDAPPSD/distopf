@@ -15,7 +15,7 @@ Method, evaluated at every simulation step t:
 * The repair time enters only through its survival function S(h) = P(D > h):
   E[ENS] = integral of u(tau) * S(tau) dtau, where u is the power that would
   be unserved if the outage were still ongoing at time tau.
-* Results over fault locations, with rate_k = fault_rate * length_k:
+* Results over fault locations, with rate_k = fault_rate_k * length_k:
     - conditional = sum_k rate_k / sum(rate) * ENS_k (p.u.*h per fault)
     - step_risk   = sum_k (1 - exp(-rate_k * dt)) * ENS_k (p.u.*h in this step)
     - annualized  = sum_k rate_k * ENS_k (p.u.*h per year at this state)
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import networkx as nx
 import numpy as np
@@ -69,14 +69,16 @@ class EENSConfig:
     """Reliability assumptions for the EENS calculation.
 
     fault_rate is in faults per unit length per year, in the same length
-    unit as branch_data["length"]. survival is S(h) = P(repair time > h).
+    unit as branch_data["length"]: one value for every zone, or a mapping
+    zone id -> rate (zones missing from the mapping get 0).
+    survival is S(h) = P(repair time > h).
     island_model "shed" serves what storage and generation can cover and sheds
     the rest; "collapse" loses the whole island at the first shortfall.
     cyclic wraps the look-ahead past the last step back to the first (for
     daily profiles); otherwise the last step's values are held.
     """
 
-    fault_rate: float
+    fault_rate: float | Mapping[int, float]
     survival: Callable[[float], float]
     horizon_h: float = 24.0
     substep_h: float = 0.25
@@ -89,8 +91,19 @@ class EENSConfig:
             raise ValueError(f"island_model must be one of {ISLAND_MODELS}")
         if self.substep_h <= 0 or self.horizon_h < self.substep_h:
             raise ValueError("require 0 < substep_h <= horizon_h")
-        if self.fault_rate < 0 or self.switching_time_h < 0:
-            raise ValueError("fault_rate and switching_time_h must be >= 0")
+        rates = (
+            self.fault_rate.values()
+            if isinstance(self.fault_rate, Mapping)
+            else [self.fault_rate]
+        )
+        if any(rate < 0 for rate in rates) or self.switching_time_h < 0:
+            raise ValueError("fault rates and switching_time_h must be >= 0")
+
+    def zone_fault_rate(self, zone: int) -> float:
+        """Faults per unit length per year in one zone."""
+        if isinstance(self.fault_rate, Mapping):
+            return float(self.fault_rate.get(zone, 0.0))
+        return float(self.fault_rate)
 
 
 # --------------------------------------------------------------------------- #
@@ -338,7 +351,7 @@ def eens_series(
         if array.shape != shape:
             raise ValueError(f"{name} has shape {array.shape}, expected {shape}")
 
-    rates = np.array([config.fault_rate * zones.length[z] for z in zone_ids])
+    rates = np.array([config.zone_fault_rate(z) * zones.length[z] for z in zone_ids])
     if rates.sum() <= 0:
         raise ValueError("total fault rate is zero; check fault_rate and line lengths")
     column = {zone: i for i, zone in enumerate(zone_ids)}

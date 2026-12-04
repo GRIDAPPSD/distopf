@@ -179,3 +179,21 @@ def test_compute_eens_on_pyomo_result():
     assert (frame["conditional"] > 0).all()
     energy = stored_energy_by_step(result.model)
     assert energy.iloc[0].tolist() == [0.5, 0.5]  # start_soc of both batteries
+
+
+def test_per_zone_fault_rates():
+    zones = chain_zones(3)
+    load = np.full((1, 3), 0.2)
+    zeros = np.zeros_like(load)
+
+    def frame(rate):
+        config = EENSConfig(fault_rate=rate, survival=exponential_survival(2.0))
+        return eens_series(zones, load, zeros, ZoneStorage.empty(3), zeros, 1.0, config)
+
+    uniform = frame(0.1)
+    mapped = frame({1: 0.1, 2: 0.1, 3: 0.1})
+    pd.testing.assert_frame_equal(uniform, mapped)
+    only_leaf = frame({3: 0.1})
+    assert only_leaf.loc[0, "conditional"] == pytest.approx(
+        only_leaf.loc[0, "ens_fault_zone_3"]
+    )
