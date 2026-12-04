@@ -119,3 +119,27 @@ def test_update_rebuilds_tables(converter):
     n_branches = len(converter.branch_data)
     converter.update()
     assert len(converter.branch_data) == n_branches
+
+
+def _branch_lengths(tmp_path, line_spec: str) -> pd.Series:
+    path = tmp_path / "tiny_length.dss"
+    path.write_text(TINY_FEEDER.replace("length=1.0 units=km", line_spec))
+    branch = DSSToCSVConverter(path).branch_data
+    return branch.set_index("type")["length"]
+
+
+@pytest.mark.parametrize(
+    "line_spec, expected_km",
+    [("length=1.0 units=km", 1.0), ("length=2.0 units=kft", 0.6096)],
+)
+def test_line_length_is_converted_to_km(tmp_path, line_spec, expected_km):
+    lengths = _branch_lengths(tmp_path, line_spec)
+    assert lengths["line"] == pytest.approx(expected_km)
+    assert np.isnan(lengths["reactor"])
+
+
+def test_unitless_line_length_is_kept_and_warned(tmp_path, caplog):
+    caplog.set_level("WARNING", logger="distopf.dss_importer.dss_to_csv_converter")
+    lengths = _branch_lengths(tmp_path, "length=1.5")
+    assert lengths["line"] == pytest.approx(1.5)
+    assert "no length unit" in caplog.text

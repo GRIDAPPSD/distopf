@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Module-level constants
 # ---------------------------------------------------------------------------
+
+logger = logging.getLogger(__name__)
 
 _OPEN_EDGE_WEIGHT = 10_000
 _BRANCH_TYPES = ("line", "transformer", "reactor")
@@ -59,7 +62,19 @@ _BRANCH_COLUMNS = [
     "v_ln_base",
     "z_base",
     "phases",
+    "length",
 ]
+# OpenDSS LineUnits code -> km. Code 0 ("none") has no unit and is not converted.
+_KM_PER_LINE_UNIT = {
+    1: 1.609344,  # miles
+    2: 0.3048,  # kft
+    3: 1.0,  # km
+    4: 1e-3,  # m
+    5: 3.048e-4,  # ft
+    6: 2.54e-5,  # inch
+    7: 1e-5,  # cm
+    8: 1e-6,  # mm
+}
 _BAT_COLUMNS = [
     "id",
     "name",
@@ -859,11 +874,13 @@ class DSSToCSVConverter:
         z_split: Optional[np.ndarray] = None,
         b_abc: Optional[np.ndarray] = None,
         shunt: Optional[dict[str, float]] = None,
+        length: float = np.nan,
     ) -> dict:
         """One branch row, normalized on the receiving bus's nominal voltage base.
 
         ``z_abc`` is an (R, X) pair of 3x3 ohm matrices; ``z_split`` is a complex
         2x2 s1/s2 ohm matrix. Whichever is not supplied is exported as NaN.
+        ``length`` is the line length in km (NaN for non-line elements).
         """
         v_base = float(self._nominal_voltage_bases[to_name])
         z_base = v_base**2 / self.s_base
@@ -900,8 +917,22 @@ class DSSToCSVConverter:
             v_ln_base=v_base,
             z_base=z_base,
             phases=phases,
+            length=length,
         )
         return row
+
+    def _line_length_km(self) -> float:
+        """Length of the active line in km.
+
+        Lines without a length unit (OpenDSS "none") keep their raw length and
+        are recorded in ``self.unitless_lines`` so the caller can warn once.
+        """
+        length = float(self.dss.Lines.Length())
+        km_per_unit = _KM_PER_LINE_UNIT.get(int(self.dss.Lines.Units()))
+        if km_per_unit is None:
+            self.unitless_lines.append(self.dss.Lines.Name())
+            return length
+        return length * km_per_unit
 
     def _branch_phases(self, from_name: str, specs: list[str]) -> str:
         """Phase letters of the active element, read from the terminal at ``from_name``."""
@@ -922,6 +953,7 @@ class DSSToCSVConverter:
         element_name: str,
         b_abc: Optional[np.ndarray] = None,
         shunt_from_transformer: bool = False,
+        length: float = np.nan,
     ) -> dict:
         """Branch row for the active two-terminal line/transformer/reactor."""
         specs = self.dss.CktElement.BusNames()
@@ -941,6 +973,7 @@ class DSSToCSVConverter:
             shunt=self._get_transformer_shunt(phases)
             if shunt_from_transformer
             else None,
+            length=length,
         )
 
     def append_lines(self, rows: list[dict]) -> None:
@@ -958,6 +991,7 @@ class DSSToCSVConverter:
                     element_type,
                     self.dss.Lines.Name(),
                     b_abc=self._get_line_susceptance(),
+                    length=self._line_length_km(),
                 )
             )
 
@@ -1021,6 +1055,7 @@ class DSSToCSVConverter:
                 )
 
             length = float(self.dss.Lines.Length())
+            length_km = self._line_length_km()
             raw = (
                 np.asarray(self.dss.Lines.RMatrix(), dtype=float)
                 + 1j * np.asarray(self.dss.Lines.XMatrix(), dtype=float)
@@ -1055,6 +1090,7 @@ class DSSToCSVConverter:
                     phases="".join(_SECONDARY_NODE_LEG[nd] for nd in sorted(nodes_1)),
                     primary_phase=self.secondary_buses[secondary_bus]["primary_phase"],
                     z_split=impedance,
+                    length=length_km,
                 )
             )
 
@@ -1114,8 +1150,16 @@ class DSSToCSVConverter:
 
     def get_branch_data(self) -> pd.DataFrame:
         rows: list[dict] = []
+        self.unitless_lines: list[str] = []
         self.append_lines(rows)
         self.append_triplex_lines(rows)
+        if self.unitless_lines:
+            logger.warning(
+                "%d lines have no length unit (e.g. %s); their 'length' is the "
+                "raw OpenDSS value, not km",
+                len(self.unitless_lines),
+                self.unitless_lines[0],
+            )
         self.append_transformers(rows)
         self.append_center_tap_transformers(rows)
         self.append_reactors(rows)
@@ -1134,6 +1178,7 @@ class DSSToCSVConverter:
             z_base="first",
             name="sum",
             phases="sum",  # parallel branches: concatenate
+            length="max",
         )
         group_keys = ["fb", "tb"]
         agg = {k: v for k, v in agg.items() if k not in group_keys}
