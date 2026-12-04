@@ -8,6 +8,7 @@ import pandas as pd
 from numpy import sqrt, zeros
 from scipy.sparse import csr_array, lil_array, vstack  # type: ignore
 import distopf as opf
+from distopf.matrix_models.base import with_int_branch_keys
 from distopf.utils.input_handlers import (
     handle_branch_input,
     handle_bus_input,
@@ -1346,7 +1347,7 @@ class LinDistBaseMP(BaseModelMP):
                 )
             df_list.append(s_df)
         s_df = pd.concat(df_list, axis=0).reset_index(drop=True)
-        return s_df
+        return with_int_branch_keys(s_df)
 
     def get_p_flows(self, x):
         df_list = []
@@ -1373,7 +1374,7 @@ class LinDistBaseMP(BaseModelMP):
                 ]
             df_list.append(df)
         df = pd.concat(df_list, axis=0).reset_index(drop=True)
-        return df
+        return with_int_branch_keys(df)
 
     def get_q_flows(self, x):
         df_list = []
@@ -1400,7 +1401,7 @@ class LinDistBaseMP(BaseModelMP):
                 ]
             df_list.append(df)
         df = pd.concat(df_list, axis=0).reset_index(drop=True)
-        return df
+        return with_int_branch_keys(df)
 
     def update(
         self,

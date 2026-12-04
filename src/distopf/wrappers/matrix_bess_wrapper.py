@@ -131,7 +131,7 @@ class MatrixBessWrapper(Wrapper):
             soc=self.get_soc(),
             objective_value=self.result.fun if hasattr(self.result, "fun") else None,
             converged=self.result.success if hasattr(self.result, "success") else True,
-            solver="clarabel",
+            solver=str(kwargs.get("solver", "clarabel")).lower(),
             result_type="opf",
             raw_result=self.result,
             model=self.model,

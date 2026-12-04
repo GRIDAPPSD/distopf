@@ -161,6 +161,19 @@ class BaseModel:
         return r, x
 
 
+
+def with_int_branch_keys(df: pd.DataFrame) -> pd.DataFrame:
+    """Make ``fb``/``tb`` integer columns, as the other backends return them.
+
+    The flow tables are filled row by row into empty columns, which leaves the
+    keys as ``object``. Rows without a branch (NaN keys) keep the column as is.
+    """
+    keys = df[["fb", "tb"]]
+    if keys.notna().all().all():
+        df[["fb", "tb"]] = keys.astype(int)
+    return df
+
+
 class LinDistBase(BaseModel):
     """
     LinDistFlow Model base class for linear power flow modeling.
@@ -886,7 +899,7 @@ class LinDistBase(BaseModel):
             s_df.loc[self.x_maps[ph].bj.to_numpy() + 1, ph] = (
                 x[self.x_maps[ph].pij] + 1j * x[self.x_maps[ph].qij]
             )
-        return s_df
+        return with_int_branch_keys(s_df)
 
     def get_p_flows(self, x):
         df = pd.DataFrame(
@@ -906,7 +919,7 @@ class LinDistBase(BaseModel):
             df.loc[self.x_maps[ph].bj.to_numpy() + 1, "from_name"] = fb_names
             df.loc[self.x_maps[ph].bj.to_numpy() + 1, "to_name"] = tb_names
             df.loc[self.x_maps[ph].bj.to_numpy() + 1, ph] = x[self.x_maps[ph].pij]
-        return df
+        return with_int_branch_keys(df)
 
     def get_q_flows(self, x):
         df = pd.DataFrame(
@@ -926,7 +939,7 @@ class LinDistBase(BaseModel):
             df.loc[self.x_maps[ph].bj.to_numpy() + 1, "from_name"] = fb_names
             df.loc[self.x_maps[ph].bj.to_numpy() + 1, "to_name"] = tb_names
             df.loc[self.x_maps[ph].bj.to_numpy() + 1, ph] = x[self.x_maps[ph].qij]
-        return df
+        return with_int_branch_keys(df)
 
     # def update(
     #     self,
