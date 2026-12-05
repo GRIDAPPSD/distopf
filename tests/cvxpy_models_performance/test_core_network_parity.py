@@ -111,6 +111,12 @@ def compare(rs, rp, tol=TOL):
 )
 def test_lindist_equality_only(case_name, objective):
     _, _, rs, rp = solve_pair(load(case_name), objective=objective, equality_only=True)
+    if objective == "voltage_min_objective_rule":
+        # Degenerate LP (no limits): some buses reach v2 ~ 0, where |V| = sqrt(v2)
+        # amplifies solver tolerance, so compare the solved variable v2 instead.
+        for result in (rs, rp):
+            phases = [ph for ph in ("a", "b", "c", "s1", "s2") if ph in result.voltages]
+            result.voltages[phases] = result.voltages[phases] ** 2
     compare(rs, rp, tol=1e-3 if objective == "voltage_min_objective_rule" else TOL)
 
 

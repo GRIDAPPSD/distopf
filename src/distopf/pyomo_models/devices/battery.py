@@ -247,15 +247,22 @@ class BatteryProvider:
 # Constraints ----------------------------------------------------------------
 
 
+def _device_rating(m: LindistModelProtocol, _id) -> float:
+    """Total rating of a battery: the sum of its per-phase ratings (``s_max``)."""
+    return sum(m.s_bat_rated[_id, phase] for phase in m.bat_phases_by_device[_id])
+
+
 def add_battery_power_limits(m: LindistModelProtocol) -> None:
-    def _d(m: LindistModelProtocol, _id, ph, t):
-        return (0, m.p_discharge[_id, t], m.s_bat_rated[_id, ph])
+    """Bound device-total charge and discharge power by the device rating."""
 
-    def _c(m: LindistModelProtocol, _id, ph, t):
-        return (0, m.p_charge[_id, t], m.s_bat_rated[_id, ph])
+    def _d(m: LindistModelProtocol, _id, t):
+        return (0, m.p_discharge[_id, t], _device_rating(m, _id))
 
-    m.battery_discharging_limits = pyo.Constraint(m.bat_phase_set, m.time_set, rule=_d)
-    m.battery_charging_limits = pyo.Constraint(m.bat_phase_set, m.time_set, rule=_c)
+    def _c(m: LindistModelProtocol, _id, t):
+        return (0, m.p_charge[_id, t], _device_rating(m, _id))
+
+    m.battery_discharging_limits = pyo.Constraint(m.bat_set, m.time_set, rule=_d)
+    m.battery_charging_limits = pyo.Constraint(m.bat_set, m.time_set, rule=_c)
 
 
 def add_battery_soc_limits(m: LindistModelProtocol) -> None:
@@ -291,6 +298,8 @@ def add_battery_net_p_bat_equal_phase_constraints(m: LindistModelProtocol) -> No
 
 
 def add_battery_energy_constraints(m: LindistModelProtocol) -> None:
+    """SOC dynamics; ``soc`` is a fraction of ``energy_capacity`` (p.u.*h)."""
+
     def storage(m: LindistModelProtocol, _id, t):
         eta_d = m.discharge_efficiency[_id]
         eta_c = m.charge_efficiency[_id]
@@ -299,7 +308,7 @@ def add_battery_energy_constraints(m: LindistModelProtocol) -> None:
         else:
             soc0 = m.soc[_id, t - 1]
         return (
-            m.soc[_id, t] - soc0
+            m.energy_capacity[_id] * (m.soc[_id, t] - soc0)
             == eta_c * m.delta_t * m.p_charge[_id, t]
             - (1 / eta_d) * m.delta_t * m.p_discharge[_id, t]
         )

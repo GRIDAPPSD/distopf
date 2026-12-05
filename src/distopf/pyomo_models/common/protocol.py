@@ -105,7 +105,7 @@ class LindistModelProtocol(Protocol):
     p_discharge: pyo.Var  # Battery discharging power
     p_bat: pyo.Var  # Net battery active power
     q_bat: pyo.Var  # Battery reactive power
-    soc: pyo.Var  # State of charge
+    soc: pyo.Var  # State of charge as a fraction of energy capacity
 
     # ==================== MAPPINGS & UTILITIES ====================
     to_bus_map: Dict[
