@@ -8,7 +8,8 @@ Array layout: ``p_bat``, ``q_bat`` are ``(n_port, n_steps)`` (ports are
 ``soc_min``, ``soc_max``, ``start_soc``, ``charge_efficiency``,
 ``discharge_efficiency``, ``annual_cycle_limit``, ``battery_n_phases``) have
 shape ``(n_device,)``. ``bat_control_type`` is a list per device and
-``bat_port_device`` maps each port to its device row.
+``bat_port_device`` maps each port to its device row. ``soc``, ``soc_min``,
+``soc_max`` and ``start_soc`` are fractions of ``energy_capacity``.
 """
 
 from __future__ import annotations
@@ -153,15 +154,16 @@ def _ports(m: CvxModel, predicate) -> tuple[np.ndarray, list]:
 
 
 def add_battery_power_limits(m: CvxModel) -> None:
-    device_rows = m.bat_port_device
-    keys = list(m.bat_phase_set)
-    upper = np.broadcast_to(column(m.s_bat_rated), (len(keys), len(m.time_set)))
+    """Bound device-total charge and discharge power by the device rating."""
+    n_dev = len(m.bat_set)
+    # Device rating = sum of its per-port (per-phase) ratings.
+    rating = np.bincount(m.bat_port_device, weights=m.s_bat_rated, minlength=n_dev)
+    upper = np.broadcast_to(column(rating), (n_dev, len(m.time_set)))
+    keys = list(m.bat_set)
     add_ranged_constraint(
-        m, "battery_discharging_limits", 0, m.p_discharge[device_rows, :], upper, keys
+        m, "battery_discharging_limits", 0, m.p_discharge, upper, keys
     )
-    add_ranged_constraint(
-        m, "battery_charging_limits", 0, m.p_charge[device_rows, :], upper, keys
-    )
+    add_ranged_constraint(m, "battery_charging_limits", 0, m.p_charge, upper, keys)
 
 
 def add_battery_soc_limits(m: CvxModel) -> None:
@@ -202,6 +204,7 @@ def add_battery_net_p_bat_equal_phase_constraints(m: CvxModel) -> None:
 
 
 def add_battery_energy_constraints(m: CvxModel) -> None:
+    """SOC dynamics; ``soc`` is a fraction of ``energy_capacity`` (p.u.*h)."""
     eta_d = column(m.discharge_efficiency)
     eta_c = column(m.charge_efficiency)
     start = column(m.start_soc)
@@ -211,7 +214,7 @@ def add_battery_energy_constraints(m: CvxModel) -> None:
     add_constraint(
         m,
         "storage",
-        m.soc - previous
+        cp.multiply(column(m.energy_capacity), m.soc - previous)
         == cp.multiply(eta_c * m.delta_t, m.p_charge)
         - cp.multiply(m.delta_t / eta_d, m.p_discharge),
         list(m.bat_set),

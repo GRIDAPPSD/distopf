@@ -78,13 +78,18 @@ def update_bat_start_soc(cases: list, step_results: list) -> list:
         next_case = cases[i + 1]
         if next_case.bat_data is None or len(next_case.bat_data) == 0:
             continue
+        # bat_data["start_soc"] is a fraction of energy_capacity. matrix_bess
+        # reports soc as energy; Pyomo and CVXPY already report a fraction.
+        soc_is_energy = result_t.backend == "matrix_bess"
         for _, soc_row in soc_df.iterrows():
             mask = next_case.bat_data["id"] == soc_row["id"]
             if mask.any():
-                # result.soc["value"] is in energy units (same as energy_capacity);
-                # bat_data["start_soc"] is a fraction in [0, 1].
-                e_cap = float(next_case.bat_data.loc[mask, "energy_capacity"].iloc[0])
-                soc_fraction = float(soc_row["value"]) / e_cap if e_cap > 0 else 0.0
+                soc_fraction = float(soc_row["value"])
+                if soc_is_energy:
+                    e_cap = float(
+                        next_case.bat_data.loc[mask, "energy_capacity"].iloc[0]
+                    )
+                    soc_fraction = soc_fraction / e_cap if e_cap > 0 else 0.0
                 next_case.bat_data.loc[mask, "start_soc"] = soc_fraction
     return cases
 
