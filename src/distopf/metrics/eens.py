@@ -454,14 +454,14 @@ BATTERY_COLUMNS = [
 
 
 def battery_table(model: Any) -> pd.DataFrame:
-    """One row per battery of a Pyomo model.
+    """One row per battery of a Pyomo model, with energies in p.u.*h.
 
-    In the Pyomo model soc, soc_min (min_soc), soc_max (max_soc) and
-    start_soc are stored energies in p.u.*h (not fractions of
-    energy_capacity), so they are used directly as energies here.
+    soc_min (min_soc), soc_max (max_soc) and start_soc are fractions of
+    energy_capacity; p_max is the total power rating (s_max) over all phases.
     """
     rows = []
     for device in getattr(model, "bat_set", []):
+        capacity = pyo.value(model.energy_capacity[device])
         p_max = sum(
             pyo.value(model.s_bat_rated[device, phase])
             for phase in model.bat_phases_by_device[device]
@@ -470,9 +470,9 @@ def battery_table(model: Any) -> pd.DataFrame:
             dict(
                 device=device,
                 bus=int(model.bat_bus_by_device[device]),
-                e_min=pyo.value(model.soc_min[device]),
-                e_max=pyo.value(model.soc_max[device]),
-                start_energy=pyo.value(model.start_soc[device]),
+                e_min=pyo.value(model.soc_min[device]) * capacity,
+                e_max=pyo.value(model.soc_max[device]) * capacity,
+                start_energy=pyo.value(model.start_soc[device]) * capacity,
                 p_max=p_max,
                 eta_charge=pyo.value(model.charge_efficiency[device]),
                 eta_discharge=pyo.value(model.discharge_efficiency[device]),
@@ -484,14 +484,17 @@ def battery_table(model: Any) -> pd.DataFrame:
 def stored_energy_by_step(model: Any) -> pd.DataFrame:
     """Battery energy (p.u.*h) at the START of each step of a solved model.
 
-    soc[t] is the end-of-step energy, so step t starts at soc[t-1] and the
-    first step starts at start_soc. Rows = step positions, columns = device.
+    soc is a fraction of energy_capacity and soc[t] is the end-of-step value,
+    so step t starts at soc[t-1] and the first step starts at start_soc.
+    Rows = step positions, columns = device.
     """
     times = list(model.time_set)
     data = {}
     for device in getattr(model, "bat_set", []):
-        start = [pyo.value(model.start_soc[device])]
-        data[device] = start + [pyo.value(model.soc[device, t]) for t in times[:-1]]
+        capacity = pyo.value(model.energy_capacity[device])
+        fractions = [pyo.value(model.start_soc[device])]
+        fractions += [pyo.value(model.soc[device, t]) for t in times[:-1]]
+        data[device] = [fraction * capacity for fraction in fractions]
     return pd.DataFrame(data, index=range(len(times)))
 
 

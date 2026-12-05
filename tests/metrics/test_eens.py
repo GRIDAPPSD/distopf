@@ -151,8 +151,9 @@ def ieee123_bat_case(n_steps: int):
 def test_eens_inputs_without_solving():
     inputs = eens_inputs(ieee123_bat_case(n_steps=4))
     batteries = inputs.batteries.set_index("bus")
-    # Pyomo min_soc/max_soc/start_soc are energies (p.u.*h), used as given.
-    assert batteries.loc[54, ["e_min", "e_max", "start_energy"]].tolist() == [0, 1, 0.5]
+    # min_soc/max_soc/start_soc (0, 1, 0.5) are fractions of energy_capacity 1.2.
+    energies = batteries.loc[54, ["e_min", "e_max", "start_energy"]].tolist()
+    assert energies == pytest.approx([0.0, 1.2, 0.6])
     assert batteries.loc[54, "p_max"] == pytest.approx(0.4)
 
     config = EENSConfig(fault_rate=0.1, survival=exponential_survival(4.0))
@@ -178,7 +179,8 @@ def test_compute_eens_on_pyomo_result():
     assert np.isfinite(frame.to_numpy()).all()
     assert (frame["conditional"] > 0).all()
     energy = stored_energy_by_step(result.model)
-    assert energy.iloc[0].tolist() == [0.5, 0.5]  # start_soc of both batteries
+    # start_soc 0.5 of energy_capacity 1.2 and 1.5.
+    assert energy.iloc[0].tolist() == pytest.approx([0.6, 0.75])
 
 
 def test_per_zone_fault_rates():

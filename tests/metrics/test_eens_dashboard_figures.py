@@ -75,7 +75,7 @@ def test_network_figure_switches_batteries_and_colorbar(case):
     assert closed.showlegend is not False and tie.showlegend is not False
 
     battery = _trace(fig, "Battery")
-    assert len(battery.x) == 2
+    assert len(battery.x) == len(data.inputs.batteries) == 7
     assert any("bat_0" in text for text in battery.text)
 
     buses = _trace(fig, "Buses")

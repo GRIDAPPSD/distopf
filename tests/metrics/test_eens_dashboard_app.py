@@ -96,7 +96,7 @@ def test_create_app_rejects_unknown_case():
 
 def test_case_change_fills_tables_and_time_steps(case_view):
     battery_data, zone_data, note, step_max, marks, step = case_view
-    assert [row["device"] for row in battery_data] == ["bat_0", "bat_1"]
+    assert [row["device"] for row in battery_data] == [f"bat_{i}" for i in range(7)]
     assert len(zone_data) == 7
     assert note == ""
     assert step_max == 23 and step == 0
@@ -121,7 +121,8 @@ def test_scenario_from_inputs_maps_rows(case_view):
     scenario = app_module.scenario_from_inputs(
         battery_data, zone_data, "lognormal", 3.0, 0.5, 1.0, "collapse"
     )
-    assert scenario.soc_percent == {"bat_0": 80.0, "bat_1": 20.0}
+    expected_soc = {f"bat_{i}": 80.0 for i in range(7)} | {"bat_1": 20.0}
+    assert scenario.soc_percent == expected_soc
     assert scenario.fault_rate == {zone: 0.2 for zone in range(1, 8)}
     assert scenario.repair_distribution == "lognormal"
     assert (scenario.repair_time_h, scenario.repair_sigma) == (3.0, 0.5)
