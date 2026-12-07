@@ -75,8 +75,11 @@ def test_network_figure_switches_batteries_and_colorbar(case):
     assert closed.showlegend is not False and tie.showlegend is not False
 
     battery = _trace(fig, "Battery")
-    assert len(battery.x) == len(data.inputs.batteries) == 7
+    assert len(battery.x) == len(data.inputs.batteries) == 5
     assert any("bat_0" in text for text in battery.text)
+    position = data.bus_data.set_index("id")[["longitude", "latitude"]]
+    expected = position.loc[data.inputs.batteries["bus"]].to_numpy()
+    assert list(zip(battery.x, battery.y)) == [tuple(xy) for xy in expected]
 
     buses = _trace(fig, "Buses")
     assert len(buses.x) == len(data.bus_data)

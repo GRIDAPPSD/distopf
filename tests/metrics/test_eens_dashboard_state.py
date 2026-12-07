@@ -43,3 +43,20 @@ def test_evaluate_responds_to_soc_and_fault_rate():
     assert evaluate(data, doubled)["annualized"].to_numpy() == pytest.approx(
         2 * frame["annualized"].to_numpy()
     )
+
+
+def test_case_has_one_sized_battery_per_loaded_zone():
+    # One battery per non-source zone with load: 1.2x and 4 h of the zone's
+    # peak load, rounded up to 10 kW / 10 kWh (0.01 p.u. on 1 MVA).
+    data = load_case_data(CASE)
+    zones = data.inputs.zones
+    bus_load = data.bus_data.set_index("id")[["pl_a", "pl_b", "pl_c"]].sum(axis=1)
+    zone_load = bus_load.groupby(bus_load.index.map(zones.bus_zone)).sum()
+    loaded = [z for z in zones.zones if z != zones.source_zone and zone_load[z] > 0]
+
+    batteries = data.inputs.batteries
+    battery_zone = batteries["bus"].map(zones.bus_zone)
+    assert sorted(battery_zone) == loaded
+    for (_, battery), zone in zip(batteries.iterrows(), battery_zone):
+        assert 0 <= battery["p_max"] - 1.2 * zone_load[zone] < 0.01
+        assert 0 <= battery["e_max"] - 4.0 * zone_load[zone] < 0.01
