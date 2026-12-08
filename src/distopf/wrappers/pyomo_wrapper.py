@@ -89,10 +89,14 @@ class PyomoWrapper(Wrapper):
             If raw_result=True: Pyomo PyoResult object with all variable results
         """
 
+        from distopf.pyomo_models.devices.battery import (
+            warn_simultaneous_charge_discharge,
+        )
+
         model_type = kwargs.pop("model_type", "lindist")
 
         if model_type in ("branchflow", "socp"):
-            return self._solve_branchflow(
+            result = self._solve_branchflow(
                 objective=objective,
                 control_regulators=control_regulators,
                 control_capacitors=control_capacitors,
@@ -100,13 +104,16 @@ class PyomoWrapper(Wrapper):
                 socp_relaxation=model_type == "socp",
                 **kwargs,
             )
-        return self._solve_lindist(
-            objective=objective,
-            control_regulators=control_regulators,
-            control_capacitors=control_capacitors,
-            raw_result=raw_result,
-            **kwargs,
-        )
+        else:
+            result = self._solve_lindist(
+                objective=objective,
+                control_regulators=control_regulators,
+                control_capacitors=control_capacitors,
+                raw_result=raw_result,
+                **kwargs,
+            )
+        warn_simultaneous_charge_discharge(self.model)
+        return result
 
     def _solve_lindist(
         self,

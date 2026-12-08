@@ -1,9 +1,12 @@
 from pathlib import Path
+import copy
+import functools
 import logging
 import warnings
 import pandas as pd
 from typing import Any, Optional, TYPE_CHECKING
 from collections.abc import Callable
+from distopf.results import SOURCE_BUS_TYPES
 from distopf.utils.call_recorder import record_call
 
 logger = logging.getLogger("distopf")
@@ -23,6 +26,40 @@ from distopf.utils.input_handlers import (
     handle_bat_input,
     handle_schedules_input,
 )
+
+
+# =============================================================================
+# Device control modes
+# =============================================================================
+
+CONTROL_MODES = ("", "P", "Q", "PQ")
+
+_CONTROL_VARIABLE_DEPRECATION = (
+    "control_variable is deprecated. It sets the control mode of generators "
+    "only (batteries keep bat_data.control_variable) and permanently changes "
+    "case.gen_data. Use run_opf(gen_control=..., bat_control=...) to set modes "
+    "for one run, or case.modify(gen_control=..., bat_control=...) to change "
+    "the case."
+)
+
+
+_BOTH_CONTROLS_ERROR = "Pass gen_control or the deprecated control_variable, not both."
+
+
+def _control_mode(value: str, name: str) -> str:
+    """Return ``value`` as one of CONTROL_MODES (case-insensitive) or raise."""
+    mode = value.strip().upper()
+    if mode not in CONTROL_MODES:
+        raise ValueError(f"{name} must be one of '', 'P', 'Q', 'PQ'; got {value!r}")
+    return mode
+
+
+def _with_control_column(data: pd.DataFrame, value: str, name: str) -> pd.DataFrame:
+    """Return a copy of a device table with every row set to control mode ``value``."""
+    mode = _control_mode(value, name)
+    data = data.copy()
+    data["control_variable"] = mode
+    return data
 
 
 # =============================================================================
@@ -185,6 +222,100 @@ def _resolve_wrapper(wrapper: Optional[str], formulation: Optional[str]) -> tupl
             )
 
     return registry[wrapper], extra_kwargs
+
+
+_PYOMO_SOLVER_CANDIDATES = (
+    "ipopt",
+    "bonmin",
+    "couenne",
+    "mindtpy",
+    "gurobi",
+    "appsi_highs",
+    "highs",
+    "scip",
+    "glpk",
+    "cbc",
+)
+
+
+@functools.cache
+def available_solvers(wrapper: str) -> list[str]:
+    """Solver names usable as ``run_opf(wrapper=wrapper, solver=...)`` here.
+
+    ``"pyomo"`` lists the known Pyomo solvers that are installed; the matrix,
+    matrix_bess and cvxpy wrappers accept any installed CVXPY solver. The
+    result is cached because checking Pyomo solvers takes about a second.
+    """
+    if wrapper == "pyomo":
+        import pyomo.environ as pyo
+
+        return [
+            name
+            for name in _PYOMO_SOLVER_CANDIDATES
+            if pyo.SolverFactory(name).available(exception_flag=False)
+        ]
+    if wrapper in ("matrix", "matrix_bess", "cvxpy"):
+        import cvxpy as cp
+
+        return list(cp.installed_solvers())
+    raise ValueError(f"Unknown wrapper: {wrapper!r}")
+
+
+def _check_solver_supports(
+    wrapper: Optional[str],
+    formulation: Optional[str],
+    objective: Any,
+    control_capacitors: bool,
+    control_regulators: bool,
+    solver: Optional[str],
+) -> None:
+    """Fail fast when ``solver`` cannot solve the problem this run would build.
+
+    Skipped without an explicit solver, for callable objectives (their form is
+    unknown) and for solvers missing from ``distopf.solver_support``.
+    """
+    if not solver or not isinstance(objective, str):
+        return
+    from distopf.solver_support import problem_class, solver_supports, solvers_for
+
+    if wrapper:
+        wrapper_name = wrapper.lower().strip()
+    elif formulation in _FORMULATION_REGISTRY:
+        wrapper_name = _FORMULATION_REGISTRY[formulation]["default_wrapper"]
+    else:
+        wrapper_name = "pyomo"
+    mi_controls = [
+        name
+        for name, enabled in (
+            ("capacitors", control_capacitors),
+            ("regulators", control_regulators),
+        )
+        if enabled
+    ]
+    problem = problem_class(formulation, objective, mi_controls, wrapper_name)
+    if solver_supports(wrapper_name, solver, problem) is False:
+        able = ", ".join(solvers_for(wrapper_name, problem)) or "none known"
+        raise ValueError(
+            f"Solver {solver!r} cannot solve this {problem} problem "
+            f"({formulation or 'lindist'} formulation, {objective} objective, "
+            f"{wrapper_name} wrapper). Solvers that can: {able}."
+        )
+
+
+def formulation_wrappers() -> dict[str, list[str]]:
+    """Map each formulation name to its compatible wrappers, default first.
+
+    Examples
+    --------
+    >>> formulation_wrappers()["lindist"]
+    ['pyomo', 'matrix', 'cvxpy']
+    """
+    options = {}
+    for name, info in _FORMULATION_REGISTRY.items():
+        default = info["default_wrapper"]
+        others = [w for w in info["compatible_wrappers"] if w != default]
+        options[name] = [default, *others]
+    return options
 
 
 class Case:
@@ -377,6 +508,19 @@ class Case:
         """The optimization model from last analysis (None if not yet run)."""
         return self._model
 
+    def _with_case_name(self, result):
+        """Fill ``result.case_name`` from this case's name when it is unset."""
+        if getattr(result, "case_name", "unset") is None:
+            result.case_name = self.name
+        return result
+
+    @property
+    def name(self) -> Optional[str]:
+        """Name of the folder or file the case was loaded from (None if built in memory)."""
+        if self._source_path is None:
+            return None
+        return Path(self._source_path).name
+
     # -------------------------------------------------------------------------
     # Analysis Methods
     # -------------------------------------------------------------------------
@@ -425,12 +569,15 @@ class Case:
             from distopf.fbs import FBS, run_fbs_with_opf_setpoints
 
             if opf_result is not None:
-                return run_fbs_with_opf_setpoints(self, opf_result)
-            return FBS(self).solve(max_iterations=100, tolerance=1e-6, verbose=False)
+                return self._with_case_name(
+                    run_fbs_with_opf_setpoints(self, opf_result)
+                )
+            result = FBS(self).solve(max_iterations=100, tolerance=1e-6, verbose=False)
+            return self._with_case_name(result)
         if solver == "opendss":
             from distopf.dss_importer.csv_to_dss_converter import run_opendss
 
-            return run_opendss(self, opf_result)
+            return self._with_case_name(run_opendss(self, opf_result))
         raise ValueError(
             f"Unknown power flow solver {solver!r}; use 'fbs' or 'opendss'"
         )
@@ -518,6 +665,8 @@ class Case:
         raw_result: bool = False,
         duals: bool = False,
         verbose: bool = False,
+        gen_control: Optional[str] = None,
+        bat_control: Optional[str] = None,
         **kwargs,
     ):
         """
@@ -526,23 +675,22 @@ class Case:
         Parameters
         ----------
         objective : str or Callable, optional
-            Objective function for optimization. String options (case-insensitive):
-            - "loss_min" or "loss": Minimize total line losses (I^2*R when the
-              model has a current variable, otherwise quadratic P^2+Q^2)
-            - "loss_pq" / "loss_i2r": Force the (P^2+Q^2)*r or l*r loss form
-            - "curtail_min" or "curtail": Minimize DER curtailment (quadratic)
-            - "gen_max": Maximize generator output (linear)
-            - "load_min": Minimize substation power (linear)
-            - "target_p_3ph": Track per-phase active power target
-            - "target_q_3ph": Track per-phase reactive power target
-            - "target_p_total": Track total active power target
-            - "target_q_total": Track total reactive power target
+            Objective function for optimization. The names accepted depend on
+            the wrapper; ``distopf.solver_support.WRAPPER_OBJECTIVES`` lists
+            them with descriptions. Case-insensitive string options:
+
+            - pyomo and cvxpy: "loss_min" (I^2*R when the model has a current
+              variable, otherwise (P^2+Q^2)*r), "loss_pq", "loss_i2r",
+              "curtail_min", "substation_power", "voltage_min" (CVR),
+              "voltage_deviation", "cost_min", "gen_cost_substation_penalty"
+            - matrix: "loss_min", "curtail_min", "target_p_total",
+              "target_q_total", "target_p_3ph", "target_q_3ph" (target
+              objectives need ``target=``: a number, or three per-phase values)
+            - matrix_bess: as matrix, plus "loss_batt" and "none"
         control_variable : str, optional
-            Control variable for generators. Options:
-            - None or "": No control (power flow only)
-            - "P": Control active power
-            - "Q": Control reactive power
-            - "PQ": Control both
+            Deprecated; use ``gen_control``. Sets the control mode of every
+            generator (not batteries) and permanently changes
+            ``case.gen_data``.
         control_regulators : bool, default False
             Enable mixed-integer regulator tap optimization
         control_capacitors : bool, default False
@@ -576,6 +724,16 @@ class Case:
         verbose : bool, default False
             If True, print diagnostic information about the solve: wrapper
             selection, schedule multiplier summaries, and timing.
+        gen_control : {"", "P", "Q", "PQ"}, optional
+            Control mode for every generator, for this run only (the case is
+            not changed). None keeps each row's ``gen_data.control_variable``.
+            "" fixes P and Q; "P" optimizes P up to the available ``p``
+            (curtailment); "Q" optimizes Q; "PQ" optimizes both.
+        bat_control : {"", "P", "Q", "PQ"}, optional
+            Control mode for every battery, for this run only. None keeps each
+            row's ``bat_data.control_variable`` (missing column means "P").
+            "" fixes P and Q at ``bat_data.p``/``q``; "P" optimizes
+            charge/discharge; "Q" optimizes Q; "PQ" optimizes both.
         **kwargs
             Additional arguments passed to solver (e.g., target, error_percent, solver)
 
@@ -594,11 +752,19 @@ class Case:
 
                 objective = resolve_objective_alias(objective)
 
+            if control_variable is not None:
+                warnings.warn(
+                    _CONTROL_VARIABLE_DEPRECATION, DeprecationWarning, stacklevel=3
+                )
+                if gen_control is not None:
+                    raise ValueError(_BOTH_CONTROLS_ERROR)
+
             logger.info(
-                "Running OPF: objective=%s, control_variable=%s, "
+                "Running OPF: objective=%s, gen_control=%s, bat_control=%s, "
                 "wrapper=%s, formulation=%s, n_steps=%d, start_step=%d",
                 objective,
-                control_variable,
+                gen_control if control_variable is None else control_variable,
+                bat_control,
                 wrapper,
                 formulation,
                 self.n_steps,
@@ -607,11 +773,19 @@ class Case:
             self._log_schedule_summary()
 
             wrapper_cls, extra_kwargs = _resolve_wrapper(wrapper, formulation)
+            _check_solver_supports(
+                wrapper,
+                formulation,
+                objective,
+                control_capacitors,
+                control_regulators,
+                kwargs.get("solver"),
+            )
             kwargs.update(extra_kwargs)
 
-            wrapper_obj = wrapper_cls(self)
+            wrapper_obj = wrapper_cls(self._with_controls(gen_control, bat_control))
 
-            # Set control variable if specified (updates gen_data)
+            # Deprecated behavior, kept as is: permanently changes self.gen_data.
             if control_variable is not None:
                 wrapper_obj.set_control_variable(control_variable)
 
@@ -628,7 +802,7 @@ class Case:
             logger.info(
                 "OPF completed (wrapper=%s, formulation=%s)", wrapper, formulation
             )
-            return result
+            return self._with_case_name(result)
         finally:
             if handler:
                 self._disable_verbose(handler)
@@ -919,6 +1093,8 @@ class Case:
         v_max: Optional[float] = None,
         cvr_p: Optional[float] = None,
         cvr_q: Optional[float] = None,
+        gen_control: Optional[str] = None,
+        bat_control: Optional[str] = None,
     ) -> "Case":
         """
         Modify case parameters in-place and return self for chaining.
@@ -930,7 +1106,7 @@ class Case:
         gen_mult : float, optional
             Multiply all generator outputs and ratings by this factor
         control_variable : str, optional
-            Set control variable for all generators: "", "P", "Q", or "PQ"
+            Deprecated; use ``gen_control``.
         v_swing : float, optional
             Set swing bus voltage (per-unit)
         v_min : float, optional
@@ -941,6 +1117,11 @@ class Case:
             Set CVR factor for active power loads
         cvr_q : float, optional
             Set CVR factor for reactive power loads
+        gen_control : {"", "P", "Q", "PQ"}, optional
+            Set ``gen_data.control_variable`` for every generator. See
+            ``run_opf`` for what each mode does.
+        bat_control : {"", "P", "Q", "PQ"}, optional
+            Set ``bat_data.control_variable`` for every battery.
 
         Returns
         -------
@@ -953,11 +1134,19 @@ class Case:
         >>> case.modify(load_mult=1.2, v_min=0.95, v_max=1.05)
         >>> v, pf = case.run_pf()
         """
+        if control_variable is not None:
+            warnings.warn(
+                _CONTROL_VARIABLE_DEPRECATION, DeprecationWarning, stacklevel=2
+            )
+            if gen_control is not None:
+                raise ValueError(_BOTH_CONTROLS_ERROR)
+            gen_control = control_variable
         modify_case(
             self,
             load_mult=load_mult,
             gen_mult=gen_mult,
-            control_variable=control_variable,
+            gen_control=gen_control,
+            bat_control=bat_control,
             v_swing=v_swing,
             v_min=v_min,
             v_max=v_max,
@@ -965,6 +1154,26 @@ class Case:
             cvr_q=cvr_q,
         )
         return self
+
+    def _with_controls(
+        self, gen_control: Optional[str], bat_control: Optional[str]
+    ) -> "Case":
+        """Return self, or a shallow copy whose device tables use the given modes.
+
+        Only the overridden tables are copied, so this case is never changed.
+        """
+        if gen_control is None and bat_control is None:
+            return self
+        case = copy.copy(self)
+        if gen_control is not None:
+            case.gen_data = _with_control_column(
+                self.gen_data, gen_control, "gen_control"
+            )
+        if bat_control is not None:
+            case.bat_data = _with_control_column(
+                self.bat_data, bat_control, "bat_control"
+            )
+        return case
 
     def copy(self) -> "Case":
         """
@@ -1578,7 +1787,7 @@ def _validate_case_data(case: Case) -> None:
 
     # Check for a real or decomposed input swing bus.
     if case.bus_data is not None:
-        swing_mask = case.bus_data.bus_type.isin(["SWING", "SWING_FREE", "IN"])
+        swing_mask = case.bus_data.bus_type.isin(SOURCE_BUS_TYPES)
         swing_buses = case.bus_data[swing_mask]
         if len(swing_buses) == 0:
             raise ValueError("Case must contain at least one SWING or IN bus")
@@ -1817,19 +2026,21 @@ def modify_case(
     case: Case,
     load_mult=None,
     gen_mult=None,
-    control_variable=None,
     v_swing=None,
     v_min=None,
     v_max=None,
     cvr_p=None,
     cvr_q=None,
+    gen_control=None,
+    bat_control=None,
 ):
     modifications = {
         key: value
         for key, value in {
             "load_mult": load_mult,
             "gen_mult": gen_mult,
-            "control_variable": control_variable,
+            "gen_control": gen_control,
+            "bat_control": bat_control,
             "v_swing": v_swing,
             "v_min": v_min,
             "v_max": v_max,
@@ -1870,21 +2081,16 @@ def modify_case(
             case.gen_data.loc[:, ["s_s1_max"]] *= gen_mult
         if "s_s2_max" in case.gen_data.columns:
             case.gen_data.loc[:, ["s_s2_max"]] *= gen_mult
-    # Modify control_variable
-    if control_variable is not None and case.gen_data is not None:
-        if control_variable == "":
-            case.gen_data.control_variable = ""
-        if control_variable.upper() == "P":
-            case.gen_data.control_variable = "P"
-        if control_variable.upper() == "Q":
-            case.gen_data.control_variable = "Q"
-        if control_variable.upper() == "PQ":
-            case.gen_data.control_variable = "PQ"
+    # Modify control modes
+    if gen_control is not None:
+        case.gen_data = _with_control_column(case.gen_data, gen_control, "gen_control")
+    if bat_control is not None:
+        case.bat_data = _with_control_column(case.bat_data, bat_control, "bat_control")
 
     # Modify swing voltage
     if v_swing is not None:
         case.bus_data.loc[
-            case.bus_data.bus_type.isin(["SWING", "SWING_FREE", "IN"]),
+            case.bus_data.bus_type.isin(SOURCE_BUS_TYPES),
             ["v_a", "v_b", "v_c"],
         ] = v_swing
 

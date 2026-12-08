@@ -14,11 +14,11 @@ from distopf import plot_gens, plot_polar
 case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_30der", ignore_schedule=True)
 
 # Run optimal power flow with loss minimization objective
-# control_variable="PQ" allows both active and reactive power control
-result = case.run_opf("loss_min", control_variable="PQ", circular_constraints=True)
+# gen_control="PQ" allows both active and reactive power control
+result = case.run_opf("loss_min", gen_control="PQ", circular_constraints=True)
 
 # To get the raw optimization result, use raw_result=True:
-# result = case.run_opf("loss_min", control_variable="PQ", raw_result=True)
+# result = case.run_opf("loss_min", gen_control="PQ", raw_result=True)
 # print(f"Objective value: {result.fun}")
 
 # Plot results
