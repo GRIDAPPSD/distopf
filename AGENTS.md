@@ -1,6 +1,6 @@
 # AGENTS.md
 
-DistOPF: multi-phase unbalanced distribution-system optimal power flow (Python >=3.11, package in `src/distopf`, built with hatchling, managed with `uv`). See also `.github/copilot-instructions.md` and `.github/skills/run-opf/SKILL.md` (how to run OPF/PF cases).
+DistOPF: multi-phase unbalanced distribution-system optimal power flow (Python >=3.11, package in `src/distopf`, built with hatchling, managed with `uv`). See also `.github/copilot-instructions.md` and `.github/skills/run-opf/SKILL.md` (how to run OPF/PF cases). Any change to `pyomo_models`, `cvxpy_models` or `cvxpy_models_performance` must be mirrored in the other two: follow `.github/skills/model-parity/SKILL.md` (checklist; links to `port-pyomo-to-cvxpy` and `vectorize-cvxpy-model`). In Claude Code, delegate the ports to the `scalar-port` (Haiku) and then `vectorize-port` (Sonnet) subagents in `.claude/agents/`, and review their diffs and test results before reporting done.
 
 ## Commands
 
