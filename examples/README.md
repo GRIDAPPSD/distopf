@@ -168,7 +168,7 @@ nonlinear Pyomo model; it is not an argument named `model_type` on `run_opf()`.
 
 | Scenario | Start With | Tips |
 |----------|-----------|------|
-| Minimize losses | `tutorials/02_loss_minimization.py` | Set `control_variable="PQ"`, use `wrapper="matrix"` |
+| Minimize losses | `tutorials/02_loss_minimization.py` | Set `gen_control="PQ"`, use `wrapper="matrix"` |
 | Voltage regulation | `tutorials/03_voltage_optimization.py` | Focus on Q or PQ control |
 | Compare control strategies | `tutorials/05_control_strategies.py` | Modify `control_variable` per generator |
 | Choose a solver | `tutorials/04_comparing_wrappers.py` | Convex → matrix, nonlinear → pyomo |

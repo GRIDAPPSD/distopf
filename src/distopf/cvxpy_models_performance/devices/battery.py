@@ -14,6 +14,7 @@ shape ``(n_device,)``. ``bat_control_type`` is a list per device and
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import cvxpy as cp
@@ -38,7 +39,13 @@ from distopf.pyomo_models.common.device_data import (
     cell_text,
 )
 from distopf.pyomo_models.common.model_types import ControlVariable
-from distopf.pyomo_models.devices.battery import _battery_data, validate_bat_data
+from distopf.pyomo_models.devices.battery import (
+    _OCTAGON,
+    _battery_data,
+    _q_range_with_fixed_p,
+    simultaneous_charge_discharge_message,
+    validate_bat_data,
+)
 
 
 def create_battery_parameters(model: Any, case: Any) -> None:
@@ -142,8 +149,11 @@ class BatteryProvider:
             return
         add_battery_power_limits(model)
         add_battery_soc_limits(model)
+        add_battery_q_limits(model)
         if config.circular_constraints:
             add_circular_battery_constraints_pq_control(model)
+        else:
+            add_battery_octagon_constraints(model)
 
 
 def _ports(m: CvxModel, predicate) -> tuple[np.ndarray, list]:
@@ -177,6 +187,37 @@ def add_battery_soc_limits(m: CvxModel) -> None:
         np.broadcast_to(column(m.soc_max), shape),
         list(m.bat_set),
     )
+
+
+def add_battery_q_limits(m: CvxModel) -> None:
+    """Per-phase Q bounds for controlled batteries; in Q mode the fixed P uses part of the rating."""
+    rows, keys = _ports(m, lambda ctrl: ctrl != ControlVariable.NONE)
+    if len(rows) == 0:
+        add_constraint(m, "battery_q_limits", [], [])
+        return
+    n_t = m.p_bat_nom.shape[1]
+    lo = np.tile(column(m.q_bat_min[rows]), (1, n_t))
+    hi = np.tile(column(m.q_bat_max[rows]), (1, n_t))
+    for k, port in enumerate(rows):
+        if m.bat_control_type[m.bat_port_device[port]] == ControlVariable.Q:
+            for j in range(n_t):
+                lo[k, j], hi[k, j] = _q_range_with_fixed_p(
+                    m.s_bat_rated[port], m.p_bat_nom[port, j], lo[k, j], hi[k, j]
+                )
+    add_ranged_constraint(m, "battery_q_limits", lo, m.q_bat[rows, :], hi, keys)
+
+
+def add_battery_octagon_constraints(m: CvxModel) -> None:
+    """Inscribed-octagon approximation of the per-phase rating for PQ-controlled batteries."""
+    selection = _ports(m, lambda ctrl: ctrl == ControlVariable.PQ)
+
+    def half_plane(a: float, b: float):
+        return lambda r: a * m.p_bat[r, :] + b * m.q_bat[r, :] <= column(
+            m.s_bat_rated[r]
+        )
+
+    for i, (a, b) in enumerate(_OCTAGON, start=1):
+        add_constraint_on_rows(m, f"bat_octagon_{i}", selection, half_plane(a, b))
 
 
 def add_battery_net_p_bat_constraints(m: CvxModel) -> None:
@@ -251,4 +292,23 @@ def add_circular_battery_constraints_pq_control(m: CvxModel) -> None:
     )
 
 
-__all__ = ["BatteryProvider", "create_battery_parameters", "validate_bat_data"]
+def warn_simultaneous_charge_discharge(model: CvxModel) -> None:
+    """Warn if a solved CVXPY model charges and discharges a battery at once."""
+    if len(model.bat_set) == 0:
+        return
+    message = simultaneous_charge_discharge_message(
+        list(model.bat_set),
+        list(model.time_set),
+        model.p_charge.value,
+        model.p_discharge.value,
+    )
+    if message:
+        warnings.warn(message, UserWarning, stacklevel=2)
+
+
+__all__ = [
+    "BatteryProvider",
+    "create_battery_parameters",
+    "validate_bat_data",
+    "warn_simultaneous_charge_discharge",
+]
