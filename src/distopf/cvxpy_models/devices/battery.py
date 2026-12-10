@@ -26,7 +26,12 @@ from distopf.pyomo_models.common.device_data import (
     cell_text,
 )
 from distopf.pyomo_models.common.model_types import ControlVariable
-from distopf.pyomo_models.devices.battery import _battery_data, validate_bat_data
+from distopf.pyomo_models.devices.battery import (
+    _OCTAGON,
+    _battery_data,
+    _q_range_with_fixed_p,
+    validate_bat_data,
+)
 
 
 def create_battery_parameters(model: Any, case: Any) -> None:
@@ -153,19 +158,29 @@ class BatteryProvider:
             return
         add_battery_power_limits(model)
         add_battery_soc_limits(model)
+        add_battery_q_limits(model)
         circular = getattr(config, "circular_constraints", True) if config else True
         if circular:
             add_circular_battery_constraints_pq_control(model)
+        else:
+            add_battery_octagon_constraints(model)
+
+
+def _device_rating(m: CvxModel, _id) -> float:
+    """Total rating of a battery: the sum of its per-phase ratings (``s_max``)."""
+    return sum(m.s_bat_rated[_id, phase] for phase in m.bat_phases_by_device[_id])
 
 
 def add_battery_power_limits(m: CvxModel) -> None:
-    def _d(m, _id, ph, t):
-        return (0, m.p_discharge[_id, t], m.s_bat_rated[_id, ph])
+    """Bound device-total charge and discharge power by the device rating."""
 
-    def _c(m, _id, ph, t):
-        return (0, m.p_charge[_id, t], m.s_bat_rated[_id, ph])
+    def _d(m, _id, t):
+        return (0, m.p_discharge[_id, t], _device_rating(m, _id))
 
-    index = (m.bat_phase_set, m.time_set)
+    def _c(m, _id, t):
+        return (0, m.p_charge[_id, t], _device_rating(m, _id))
+
+    index = (m.bat_set, m.time_set)
     add_constraint(m, "battery_discharging_limits", index, _d)
     add_constraint(m, "battery_charging_limits", index, _c)
 
@@ -175,6 +190,42 @@ def add_battery_soc_limits(m: CvxModel) -> None:
         return (m.soc_min[_id], m.soc[_id, t], m.soc_max[_id])
 
     add_constraint(m, "battery_soc_limits", (m.bat_set, m.time_set), battery_soc_limits)
+
+
+def add_battery_q_limits(m: CvxModel) -> None:
+    """Per-phase Q bounds for controlled batteries; in Q mode the fixed P uses part of the rating."""
+
+    def rule(m, _id, ph, t):
+        control = m.bat_control_type[_id]
+        if control == ControlVariable.NONE:
+            return SKIP
+        lo = m.q_bat_min[_id, ph]
+        hi = m.q_bat_max[_id, ph]
+        if control == ControlVariable.Q:
+            lo, hi = _q_range_with_fixed_p(m.s_bat_rated[_id, ph], m.p_bat_nom[_id, ph, t], lo, hi)
+        return (lo, m.q_bat[_id, ph, t], hi)
+
+    add_constraint(m, "battery_q_limits", (m.bat_phase_set, m.time_set), rule)
+
+
+def add_battery_octagon_constraints(m: CvxModel) -> None:
+    """Inscribed-octagon approximation of the per-phase rating for PQ-controlled batteries."""
+
+    def make_rule(a: float, b: float):
+        def rule(m, _id, ph, t):
+            if m.bat_control_type[_id] != ControlVariable.PQ:
+                return SKIP
+            return (
+                a * m.p_bat[_id, ph, t] + b * m.q_bat[_id, ph, t]
+                <= m.s_bat_rated[_id, ph]
+            )
+
+        return rule
+
+    for i, (a, b) in enumerate(_OCTAGON, start=1):
+        add_constraint(
+            m, f"bat_octagon_{i}", (m.bat_phase_set, m.time_set), make_rule(a, b)
+        )
 
 
 def add_battery_net_p_bat_constraints(m: CvxModel) -> None:
@@ -201,6 +252,8 @@ def add_battery_net_p_bat_equal_phase_constraints(m: CvxModel) -> None:
 
 
 def add_battery_energy_constraints(m: CvxModel) -> None:
+    """SOC dynamics; ``soc`` is a fraction of ``energy_capacity`` (p.u.*h)."""
+
     def storage(m, _id, t):
         eta_d = m.discharge_efficiency[_id]
         eta_c = m.charge_efficiency[_id]
@@ -209,7 +262,7 @@ def add_battery_energy_constraints(m: CvxModel) -> None:
         else:
             soc0 = m.soc[_id, t - 1]
         return (
-            m.soc[_id, t] - soc0
+            m.energy_capacity[_id] * (m.soc[_id, t] - soc0)
             == eta_c * m.delta_t * m.p_charge[_id, t]
             - (1 / eta_d) * m.delta_t * m.p_discharge[_id, t]
         )

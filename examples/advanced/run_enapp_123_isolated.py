@@ -27,7 +27,7 @@ def main() -> None:
     case.schedules["PV"] = 1.0
     case.schedules["default"] = 1.0
     case.schedules["price"] = 0
-    case.modify(gen_mult=5, control_variable="PQ", v_min=0.0, v_max=2.0)
+    case.modify(gen_mult=5, gen_control="PQ", v_min=0.0, v_max=2.0)
     case.gen_data["cost"] = 10
     print("Total Load: \n")
     print(case.bus_data.loc[:, ["pl_a", "pl_b", "pl_c"]].sum())

@@ -47,6 +47,7 @@ import pyomo.environ as pyo  # type: ignore
 from distopf.pyomo_models.common.registry import DeviceProvider
 from distopf.pyomo_models.common.data import parse_phases
 from distopf.pyomo_models.common.model_types import ControlVariable
+from distopf.utils.ngon import ngon_line_equations
 from distopf.pyomo_models.common.device_data import (
     TOL,
     NetworkContext,
@@ -80,9 +81,9 @@ _P_FIXED = (ControlVariable.NONE, ControlVariable.Q)
 _Q_FIXED = (ControlVariable.NONE, ControlVariable.P)
 
 # Right half (P >= 0) of an octagon inscribed in the rating circle:
-# coefficients (a, b) of a*p + b*q <= s_max.
-_C = math.sqrt(2) - 1
-_OCTAGON_HALF = ((_C, 1.0), (1.0, _C), (1.0, -_C), (_C, -1.0))
+# coefficients (a, b) of a*p + b*q <= s_max. Generators cannot absorb P, so the
+# sides facing P < 0 are not needed.
+_OCTAGON_HALF = tuple((a, b) for a, b in ngon_line_equations(8) if a > 0)
 
 
 def _cfg(config: Any, key: str, default: Any) -> Any:
@@ -541,11 +542,18 @@ def add_gen_constant_q_constraints(m: Any) -> None:
 
 
 def add_gen_balanced_constraints(m: Any) -> None:
-    """Equal P and Q on consecutive phases of generators flagged `balanced`."""
+    """Equal P and Q on consecutive phases of generators flagged `balanced`.
 
-    def make_rule(var_name: str):
+    A quantity already fixed per phase by the control mode (P in NONE/Q, Q in
+    NONE/P) is not balanced again: the extra equalities would be redundant or
+    inconsistent. Control mode is per device, so checking `left` is enough.
+    """
+
+    def make_rule(var_name: str, fixed_modes):
         def rule(m, device, left, right, time):
             if not pyo.value(m.gen_balanced[device]):
+                return pyo.Constraint.Skip
+            if m.gen_control[device, left] in fixed_modes:
                 return pyo.Constraint.Skip
             var = getattr(m, var_name)
             return var[device, left, time] == var[device, right, time]
@@ -553,10 +561,10 @@ def add_gen_balanced_constraints(m: Any) -> None:
         return rule
 
     m.gen_balanced_p = pyo.Constraint(
-        m.gen_phase_pair_set, m.time_set, rule=make_rule("p_gen")
+        m.gen_phase_pair_set, m.time_set, rule=make_rule("p_gen", _P_FIXED)
     )
     m.gen_balanced_q = pyo.Constraint(
-        m.gen_phase_pair_set, m.time_set, rule=make_rule("q_gen")
+        m.gen_phase_pair_set, m.time_set, rule=make_rule("q_gen", _Q_FIXED)
     )
 
 

@@ -1,15 +1,55 @@
 """Named battery devices with balanced phase power and SOC dynamics.
 
-Tables use device_name, bus_name, phases, s_max and energy_capacity; existing
-bus-ID tables remain supported. Total P/Q and ratings are divided across phases.
-Optional SOC/efficiency fields retain their legacy defaults. Missing control
-mode defaults to P; blank fixes P and Q. Existing component names are retained.
+CSV schema (case.bat_data)
+--------------------------
+Required columns:
+    device_name       Unique battery name. Legacy tables keyed by bus ``id`` are
+                      translated automatically.
+    bus_name          AC bus the battery connects to.
+    phases            e.g. "abc", "a".
+    s_max             Apparent-power rating of the whole device (> 0). Split
+                      evenly across its phases.
+    energy_capacity   Usable energy (power units x hours, e.g. p.u.*h) (> 0).
+
+Optional columns (default):
+    control_variable  "P", "Q", "PQ" or blank. A missing column means "P".
+                      Blank means NONE: P and Q are both fixed.
+    p, q              Device-total setpoints, split evenly across phases.
+                      ``p`` is used in modes NONE and Q (ignored in P and PQ);
+                      ``q`` is used in modes NONE and P (ignored in Q and PQ).
+    start_soc (0.5), min_soc (0), max_soc (1)
+                      Fractions of ``energy_capacity``,
+                      0 <= min_soc <= start_soc <= max_soc <= 1.
+    charge_efficiency (1), discharge_efficiency (1)
+                      In (0, 1].
+    q_min, q_max      Device-total reactive limits (default -s_max, s_max),
+                      clamped to the rating and split evenly across phases.
+    annual_cycle_limit
+                      Validated but not yet used by the model.
+
+Inverter limits (same logic as generators, but all four P/Q quadrants):
+    P, Q, PQ    q within [q_min, q_max] per phase.
+    Q           q also within +-sqrt(s^2 - p^2) per phase, with p fixed.
+    PQ          p^2 + q^2 <= s^2 per phase, or an inscribed octagon when
+                ``circular_constraints`` is False.
+    Device-total p_charge and p_discharge are each bounded by s_max.
+
+Conventions:
+    Positive p/q is injection into the AC bus, so negative p is charging.
+    ``energy_capacity * (soc[t] - soc[t-1])
+    = charge_efficiency * delta_t * p_charge - delta_t / discharge_efficiency * p_discharge``
+    with ``delta_t`` in hours. ``p_charge`` and ``p_discharge`` are device
+    totals and are not mutually exclusive; see
+    ``warn_simultaneous_charge_discharge``.
 """
 
 from __future__ import annotations
 
+import math
+import warnings
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyomo.environ as pyo  # type: ignore
 
@@ -29,10 +69,23 @@ from distopf.pyomo_models.common.device_data import (
     check_phases,
     finish_validation,
     row_label,
+    TOL,
 )
+from distopf.utils.ngon import ngon_line_equations
 
 _PHASES = ("a", "b", "c", "s1", "s2")
 _REQUIRED = {"device_name", "bus_name", "phases", "s_max", "energy_capacity"}
+# Octagon inscribed in the rating circle (a*p + b*q <= s_max). All eight sides,
+# since a battery can both inject and absorb P.
+_OCTAGON = tuple(ngon_line_equations(8))
+
+
+def _q_range_with_fixed_p(
+    s_max: float, p: float, lo: float, hi: float
+) -> tuple[float, float]:
+    """Reactive range [lo, hi] narrowed to the rating left by a fixed P."""
+    cap = math.sqrt(max(0.0, s_max**2 - p**2))
+    return max(-cap, lo), min(cap, hi)
 
 
 def _battery_data(model: Any, case: Any) -> pd.DataFrame:
@@ -62,13 +115,14 @@ def validate_bat_data(data: pd.DataFrame, ctx: NetworkContext) -> None:
         "batteries use 'device_name' and 'bus_name'",
     )
     errors: list[str] = []
+    infeasible: list[str] = []
     check_device_names(data, errors)
     for index, row in data.iterrows():
         label = row_label(row, index)
         phases = check_phases(label, row["phases"], _PHASES, errors)
         if phases is not None:
             check_connection(label, cell_text(row["bus_name"]), phases, ctx, errors)
-        cell_required_float(row, "s_max", label, errors, gt=0)
+        s_max = cell_required_float(row, "s_max", label, errors, gt=0)
         cell_required_float(row, "energy_capacity", label, errors, gt=0)
         values: dict[str, float] = {}
         for key, default in (
@@ -95,10 +149,42 @@ def validate_bat_data(data: pd.DataFrame, ctx: NetworkContext) -> None:
         if q_min is not None and q_max is not None and q_min > q_max:
             errors.append(f"{label}: q_min must not exceed q_max")
         try:
-            cell_control(row)
+            control = cell_control(row)
         except ValueError as exc:
             errors.append(f"{label}: {exc}")
-    finish_validation("bat_data", errors, [], [])
+            continue
+        if s_max is not None:
+            _check_setpoints_fit(
+                label, control, s_max, values["p"], values["q"], q_min, q_max, infeasible
+            )
+    finish_validation("bat_data", errors, infeasible, [])
+
+
+def _check_setpoints_fit(
+    label: str,
+    control: ControlVariable,
+    s_max: float,
+    p: float,
+    q: float,
+    q_min: float | None,
+    q_max: float | None,
+    infeasible: list[str],
+) -> None:
+    """Fixed setpoints must fit the rating (device totals; same checks as generators)."""
+    lo = -s_max if q_min is None else max(-s_max, q_min)
+    hi = s_max if q_max is None else min(s_max, q_max)
+    if control == ControlVariable.Q:
+        if abs(p) > s_max + TOL:
+            infeasible.append(f"{label}: fixed p={p:g} exceeds s_max={s_max:g}")
+            return
+        q_lo, q_hi = _q_range_with_fixed_p(s_max, p, lo, hi)
+        if q_lo > q_hi + TOL:
+            infeasible.append(
+                f"{label}: q limits [{lo:g}, {hi:g}] do not fit in the rating "
+                f"left by p={p:g}"
+            )
+    elif control == ControlVariable.P and not lo - TOL <= q <= hi + TOL:
+        infeasible.append(f"{label}: fixed q={q:g} is outside [{lo:g}, {hi:g}]")
 
 
 def create_battery_parameters(model: Any, case: Any) -> None:
@@ -239,23 +325,33 @@ class BatteryProvider:
             return
         add_battery_power_limits(model)
         add_battery_soc_limits(model)
+        add_battery_q_limits(model)
         circular = getattr(config, "circular_constraints", True) if config else True
         if circular:
             add_circular_battery_constraints_pq_control(model)
+        else:
+            add_battery_octagon_constraints(model)
 
 
 # Constraints ----------------------------------------------------------------
 
 
+def _device_rating(m: LindistModelProtocol, _id) -> float:
+    """Total rating of a battery: the sum of its per-phase ratings (``s_max``)."""
+    return sum(m.s_bat_rated[_id, phase] for phase in m.bat_phases_by_device[_id])
+
+
 def add_battery_power_limits(m: LindistModelProtocol) -> None:
-    def _d(m: LindistModelProtocol, _id, ph, t):
-        return (0, m.p_discharge[_id, t], m.s_bat_rated[_id, ph])
+    """Bound device-total charge and discharge power by the device rating."""
 
-    def _c(m: LindistModelProtocol, _id, ph, t):
-        return (0, m.p_charge[_id, t], m.s_bat_rated[_id, ph])
+    def _d(m: LindistModelProtocol, _id, t):
+        return (0, m.p_discharge[_id, t], _device_rating(m, _id))
 
-    m.battery_discharging_limits = pyo.Constraint(m.bat_phase_set, m.time_set, rule=_d)
-    m.battery_charging_limits = pyo.Constraint(m.bat_phase_set, m.time_set, rule=_c)
+    def _c(m: LindistModelProtocol, _id, t):
+        return (0, m.p_charge[_id, t], _device_rating(m, _id))
+
+    m.battery_discharging_limits = pyo.Constraint(m.bat_set, m.time_set, rule=_d)
+    m.battery_charging_limits = pyo.Constraint(m.bat_set, m.time_set, rule=_c)
 
 
 def add_battery_soc_limits(m: LindistModelProtocol) -> None:
@@ -265,6 +361,49 @@ def add_battery_soc_limits(m: LindistModelProtocol) -> None:
     m.battery_soc_limits = pyo.Constraint(
         m.bat_set, m.time_set, rule=battery_soc_limits
     )
+
+
+def add_battery_q_limits(m: LindistModelProtocol) -> None:
+    """Per-phase Q bounds for controlled batteries; in Q mode the fixed P uses part of the rating."""
+
+    def rule(m: LindistModelProtocol, _id, ph, t):
+        control = m.bat_control_type[_id]
+        if control == ControlVariable.NONE:
+            return pyo.Constraint.Skip
+        lo = pyo.value(m.q_bat_min[_id, ph])
+        hi = pyo.value(m.q_bat_max[_id, ph])
+        if control == ControlVariable.Q:
+            lo, hi = _q_range_with_fixed_p(
+                pyo.value(m.s_bat_rated[_id, ph]),
+                pyo.value(m.p_bat_nom[_id, ph, t]),
+                lo,
+                hi,
+            )
+        return (lo, m.q_bat[_id, ph, t], hi)
+
+    m.battery_q_limits = pyo.Constraint(m.bat_phase_set, m.time_set, rule=rule)
+
+
+def add_battery_octagon_constraints(m: LindistModelProtocol) -> None:
+    """Inscribed-octagon approximation of the per-phase rating for PQ-controlled batteries."""
+
+    def make_rule(a: float, b: float):
+        def rule(m: LindistModelProtocol, _id, ph, t):
+            if m.bat_control_type[_id] != ControlVariable.PQ:
+                return pyo.Constraint.Skip
+            return (
+                a * m.p_bat[_id, ph, t] + b * m.q_bat[_id, ph, t]
+                <= m.s_bat_rated[_id, ph]
+            )
+
+        return rule
+
+    for i, (a, b) in enumerate(_OCTAGON, start=1):
+        setattr(
+            m,
+            f"bat_octagon_{i}",
+            pyo.Constraint(m.bat_phase_set, m.time_set, rule=make_rule(a, b)),
+        )
 
 
 def add_battery_net_p_bat_constraints(m: LindistModelProtocol) -> None:
@@ -291,6 +430,8 @@ def add_battery_net_p_bat_equal_phase_constraints(m: LindistModelProtocol) -> No
 
 
 def add_battery_energy_constraints(m: LindistModelProtocol) -> None:
+    """SOC dynamics; ``soc`` is a fraction of ``energy_capacity`` (p.u.*h)."""
+
     def storage(m: LindistModelProtocol, _id, t):
         eta_d = m.discharge_efficiency[_id]
         eta_c = m.charge_efficiency[_id]
@@ -299,7 +440,7 @@ def add_battery_energy_constraints(m: LindistModelProtocol) -> None:
         else:
             soc0 = m.soc[_id, t - 1]
         return (
-            m.soc[_id, t] - soc0
+            m.energy_capacity[_id] * (m.soc[_id, t] - soc0)
             == eta_c * m.delta_t * m.p_charge[_id, t]
             - (1 / eta_d) * m.delta_t * m.p_discharge[_id, t]
         )
@@ -378,4 +519,61 @@ def add_circular_battery_constraints(m: LindistModelProtocol) -> None:
     )
 
 
-__all__ = ["BatteryProvider", "create_battery_parameters", "validate_bat_data"]
+# Post-solve check -------------------------------------------------------------
+
+# Interior-point solvers leave inactive bounds near 1e-7; real overlap is far larger.
+SIMULTANEOUS_TOLERANCE = 1e-5
+
+
+def simultaneous_charge_discharge_message(
+    devices: list[str],
+    times: list[Any],
+    p_charge: np.ndarray,
+    p_discharge: np.ndarray,
+    tolerance: float = SIMULTANEOUS_TOLERANCE,
+) -> str | None:
+    """Describe steps where a battery both charges and discharges, or return None.
+
+    ``p_charge`` and ``p_discharge`` have shape ``(len(devices), len(times))``.
+    """
+    overlap = np.minimum(p_charge, p_discharge)
+    flagged = overlap > tolerance
+    if not flagged.any():
+        return None
+    row, col = np.unravel_index(np.argmax(overlap), overlap.shape)
+    return (
+        f"Battery charging and discharging are both nonzero in the same time step "
+        f"for {int(flagged.sum())} device-step(s); the largest is "
+        f"{overlap[row, col]:.4g} on '{devices[row]}' at t={times[col]}. "
+        "The model does not prevent this. With efficiencies below 1 it wastes "
+        "stored energy, so this dispatch is not physically achievable. See "
+        "'Simultaneous charge and discharge' in the README."
+    )
+
+
+def warn_simultaneous_charge_discharge(model: Any) -> None:
+    """Warn if a solved Pyomo model charges and discharges a battery at once."""
+    devices = list(model.bat_set)
+    if not devices:
+        return
+    times = list(model.time_set)
+
+    def values(var: Any) -> np.ndarray:
+        return np.array(
+            [[pyo.value(var[device, t]) for t in times] for device in devices]
+        )
+
+    message = simultaneous_charge_discharge_message(
+        devices, times, values(model.p_charge), values(model.p_discharge)
+    )
+    if message:
+        warnings.warn(message, UserWarning, stacklevel=2)
+
+
+__all__ = [
+    "BatteryProvider",
+    "create_battery_parameters",
+    "simultaneous_charge_discharge_message",
+    "validate_bat_data",
+    "warn_simultaneous_charge_discharge",
+]

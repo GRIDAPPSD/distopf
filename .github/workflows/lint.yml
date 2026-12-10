@@ -39,7 +39,7 @@ jobs:
       run: |
         conda install -y pip
         python -m pip install uv 
-        uv pip install . ruff pytest mypy --system
+        uv pip install ".[dashboard]" ruff pytest mypy --system
     - name: Lint with ruff
       run: |
         # Test code with ruff. This will check for syntax and runtime errors.

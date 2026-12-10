@@ -15,7 +15,7 @@ import pandas as pd
 case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_30der")
 
 # Run optimization in 1 line:
-result = case.run_opf("loss_min", control_variable="PQ")
+result = case.run_opf("loss_min", gen_control="PQ")
 
 # That's it! Results are in the result object
 v = result.voltages[["a", "b", "c"]].apply(pd.to_numeric, errors="coerce")

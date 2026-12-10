@@ -71,7 +71,7 @@ def main() -> None:
         ignore_gen=True,
         ignore_bat=True,
     )
-    case.modify(control_variable="", v_max=1.06)
+    case.modify(gen_control="", v_max=1.06)
     central = case.run_opf()
 
     sources = {area_name: data["up_buses"][0] for area_name, data in AREA_INFO.items()}

@@ -51,7 +51,8 @@ def create_model(
 
     ``kwargs`` must be in ``BUILDER_OPTIONS`` or ``extra_options`` (options added
     by an extension's providers); unknown names raise ``TypeError``.
-    Branches with ``status == "OPEN"`` are left out of the network.
+    Branches with ``status == "OPEN"`` are left out of the network; the input
+    case is not modified.
     """
     unknown = sorted(set(kwargs) - BUILDER_OPTIONS - set(extra_options))
     if unknown:

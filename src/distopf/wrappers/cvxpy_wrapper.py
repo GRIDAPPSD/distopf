@@ -40,10 +40,14 @@ class CvxpyWrapper(PyomoWrapper):
         Accepts the same arguments as :meth:`PyomoWrapper.solve`. ``solver`` is
         a CVXPY solver name (default: chosen automatically).
         """
+        from distopf.cvxpy_models_performance.devices.battery import (
+            warn_simultaneous_charge_discharge,
+        )
+
         model_type = kwargs.pop("model_type", "lindist")
         if model_type in ("branchflow", "socp", "sdp"):
             sdp_relaxation = kwargs.pop("sdp_relaxation", False) or model_type == "sdp"
-            return self._solve_branchflow(
+            result = self._solve_branchflow(
                 objective=objective,
                 control_regulators=control_regulators,
                 control_capacitors=control_capacitors,
@@ -52,13 +56,16 @@ class CvxpyWrapper(PyomoWrapper):
                 sdp_relaxation=sdp_relaxation,
                 **kwargs,
             )
-        return self._solve_lindist(
-            objective=objective,
-            control_regulators=control_regulators,
-            control_capacitors=control_capacitors,
-            raw_result=raw_result,
-            **kwargs,
-        )
+        else:
+            result = self._solve_lindist(
+                objective=objective,
+                control_regulators=control_regulators,
+                control_capacitors=control_capacitors,
+                raw_result=raw_result,
+                **kwargs,
+            )
+        warn_simultaneous_charge_discharge(self.model)
+        return result
 
     def _combined_objective(
         self,

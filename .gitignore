@@ -17,5 +17,7 @@ scratch/*
 */.ipynb_checkpoints/*
 graphify-out/
 CLAUDE.md
-.claude/
+.claude/*
+!.claude/agents/
+!.claude/skills/
 benchmarks/

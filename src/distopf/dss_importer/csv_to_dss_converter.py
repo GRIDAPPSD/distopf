@@ -659,6 +659,8 @@ def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
     bus = case.bus_data
     existing = {name.lower() for name in dss.Circuit.AllElementNames()}
     kva_base = dict(zip(bus["id"], bus["s_base"] / 1e3))
+    # Result rows are named by bus, as strings, like the OPF results.
+    bus_name = dict(zip(bus["id"], bus["name"].astype(str)))
     tables = {
         key: [] for key in ("p_gen", "q_gen", "p_load", "q_load", "q_cap", "u_cap")
     }
@@ -672,7 +674,7 @@ def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
             p: -element_kva(f"Generator.{gen['name']}_{p}") / kva_base[gen["id"]]
             for p in phases
         }
-        lead = {"id": gen["id"], "name": gen["name"], "t": t}
+        lead = {"id": gen["id"], "name": bus_name[gen["id"]], "t": t}
         tables["p_gen"].append(
             _device_row(lead, phases, {p: v.real for p, v in power.items()})
         )
@@ -682,7 +684,7 @@ def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
 
     for _, cap in case.cap_data.iterrows():
         phases = _split_phases(cap["phases"])
-        lead = {"id": cap["id"], "name": cap["name"], "t": t}
+        lead = {"id": cap["id"], "name": bus_name[cap["id"]], "t": t}
         elements = {p: f"Capacitor.{cap['name']}_{p}" for p in phases}
         q = {p: -element_kva(e).imag / kva_base[cap["id"]] for p, e in elements.items()}
         on = {p: float(e.lower() in existing) for p, e in elements.items()}
@@ -701,7 +703,7 @@ def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
                 power[target] = power.get(target, 0j) + load / (
                     2 if phase == "s1s2" else 1
                 )
-        lead = {"id": row["id"], "name": row["name"], "t": t}
+        lead = {"id": row["id"], "name": bus_name[row["id"]], "t": t}
         tables["p_load"].append(
             _device_row(lead, phases, {p: v.real for p, v in power.items()})
         )
@@ -720,6 +722,7 @@ def _solved_battery_rows(case: Case, t: int) -> dict[str, list[dict]]:
         return tables
     existing = {name.lower() for name in dss.Circuit.AllElementNames()}
     kva_base = dict(zip(case.bus_data["id"], case.bus_data["s_base"] / 1e3))
+    bus_name = dict(zip(case.bus_data["id"], case.bus_data["name"].astype(str)))
     node_phase = {1: "a", 2: "b", 3: "c"}
     for _, bat in case.bat_data.iterrows():
         phases = _split_phases(bat.get("phases", "abc"))
@@ -727,7 +730,7 @@ def _solved_battery_rows(case: Case, t: int) -> dict[str, list[dict]]:
         if f"storage.{bat['name']}".lower() in existing:
             kva = _kva_by_node(f"Storage.{bat['name']}")
             power = {node_phase[n]: -v / kva_base[bat["id"]] for n, v in kva.items()}
-        lead = {"id": bat["id"], "name": bat["name"], "t": t}
+        lead = {"id": bat["id"], "name": bus_name[bat["id"]], "t": t}
         tables["p_bat"].append(
             _device_row(lead, phases, {p: v.real for p, v in power.items()})
         )

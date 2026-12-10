@@ -1,6 +1,6 @@
 [project]
 name = "distopf"
-version = "1.1.0"
+version = "1.2.0"
 description = "A package for solving unbalanced three-phase distribution system optimal power flow problems."
 readme = "README.md"
 authors = [
@@ -31,6 +31,9 @@ nlp = [
 cim = [
     "cim-graph==0.4.1a2",
     "gridappsd-python==2025.3.2a13",
+]
+dashboard = [
+    "dash>=4.5.2",
 ]
 
 [build-system]
