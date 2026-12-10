@@ -38,6 +38,16 @@ LOSS = {
     "lindist": gad_models.loss_objective_rule,
     "branchflow": gad_models.common.objectives.loss_objective_auto_rule,
 }
+
+
+# Losses are ~1e-2 pu, so ipopt stops with Q decisions ~1e-4 from the optimum;
+# scaling the objective by 1e3 converges the controlled cases to ~1e-6.
+def scaled(rule):
+    # One-argument rule: pyomo passes an index to rules with more parameters.
+    return lambda model: 1e3 * rule(model)
+
+
+SCALED_LOSS = {name: scaled(rule) for name, rule in LOSS.items()}
 FORMULATIONS = {
     "lindist": (pyomo_models.create_lindist_model, gad_models.create_lindist_model),
     "branchflow": (
@@ -48,15 +58,21 @@ FORMULATIONS = {
 
 
 def legacy_case(name: str, **kwargs) -> distopf.Case:
-    return distopf.create_case(distopf.CASES_DIR / "csv" / name, **kwargs)
+    """Bundled case with loose voltage limits (0.5-1.5 pu).
+
+    ieee123_30der violates 0.95 pu without voltage control, which makes every
+    model infeasible; the limits are not what these tests compare.
+    """
+    case = distopf.create_case(distopf.CASES_DIR / "csv" / name, **kwargs)
+    case.bus_data["v_min"] = 0.5
+    case.bus_data["v_max"] = 1.5
+    return case
 
 
 def fixed_devices(case: distopf.Case) -> distopf.Case:
-    """Every generator fixed, no batteries and loose voltage limits: a power flow."""
+    """Every generator fixed and no batteries: a power flow."""
     case.gen_data["control_variable"] = ""
     case.bat_data = case.bat_data.iloc[0:0]
-    case.bus_data["v_min"] = 0.5
-    case.bus_data["v_max"] = 1.5
     return case
 
 
@@ -107,7 +123,15 @@ def start_fixed_devices(model) -> None:
             calculate_variable_from_constraint(getattr(model, variable)[index], con)
 
 
-def solve_both(case, formulation, objective, solver="ipopt", gad_case=None, **options):
+def solve_both(
+    case,
+    formulation,
+    objective,
+    solver="ipopt",
+    gad_case=None,
+    prepare_pyomo=None,
+    **options,
+):
     """(pyomo result, gad result) of the same case, formulation and objective.
 
     BranchFlow is nonconvex (``l_ab^2 = l_aa * l_bb`` leaves the sign of the
@@ -117,11 +141,14 @@ def solve_both(case, formulation, objective, solver="ipopt", gad_case=None, **op
     """
     pyomo_factory, gad_factory = FORMULATIONS[formulation]
     gad_case = to_gad_case(case) if gad_case is None else gad_case
+    prepare_pyomo = prepare_pyomo or (lambda model: None)
     pyomo_model = pyomo_factory(case, **options)
     pyomo_models.set_objective(pyomo_model, objective)
+    prepare_pyomo(pyomo_model)
     if formulation == "branchflow":
         lindist = pyomo_models.create_lindist_model(case, **options)
         pyomo_models.set_objective(lindist, LOSS["lindist"])
+        prepare_pyomo(lindist)
         pyomo_models.solve(lindist, solver, duals=False)
         start_network(pyomo_model, lindist)
         start_currents(pyomo_model)
@@ -195,11 +222,23 @@ def test_q_control_matches_pyomo_balanced_generators(formulation):
     gad_case = to_gad_case(case)  # every generator is equal per phase -> ganged
     assert (gad_case.gen_data.phases == "abc").all()
     case.gen_data["balanced"] = True
+
+    def drop_redundant_balance(model):
+        # P is fixed in Q control, so pyomo's equal-P constraints and P limits
+        # (lower == upper) repeat gen_constant_p; ipopt then stops with "too
+        # few degrees of freedom".
+        model.gen_balanced_p.deactivate()
+        model.gen_p_limits.deactivate()
+
     pyomo_result, gad_result = solve_both(
-        case, formulation, LOSS[formulation], gad_case=gad_case
+        case,
+        formulation,
+        SCALED_LOSS[formulation],
+        gad_case=gad_case,
+        prepare_pyomo=drop_redundant_balance,
     )
     assert gad_result.objective_value == pytest.approx(
-        pyomo_result.objective_value, abs=TOL
+        pyomo_result.objective_value, rel=1e-6
     )
     assert_same_power_flow(pyomo_result, gad_result)
 
@@ -243,11 +282,10 @@ def test_batteries_match_pyomo_with_unit_energy_capacity(formulation):
     case = legacy_case("ieee123_30der", n_steps=4)
     case.gen_data["control_variable"] = ""
     case.bat_data["energy_capacity"] = 1.0
-    pyomo_result, gad_result = solve_both(
-        case, formulation, gad_models.substation_cost_objective_rule
-    )
+    # Losses are strictly convex in the flows, so the battery dispatch is unique.
+    pyomo_result, gad_result = solve_both(case, formulation, SCALED_LOSS[formulation])
     assert gad_result.objective_value == pytest.approx(
-        pyomo_result.objective_value, rel=1e-6, abs=TOL
+        pyomo_result.objective_value, rel=1e-5
     )
     assert_same_power_flow(pyomo_result, gad_result)
     soc = gad_result.soc.merge(
