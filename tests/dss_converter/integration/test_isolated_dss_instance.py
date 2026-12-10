@@ -107,8 +107,8 @@ def test_run_opendss_gad_ignores_and_preserves_another_loaded_circuit(
 
 
 def test_old_and_gad_converters_keep_separate_circuits():
-    old = DSSToCSVConverter(DSS_FILE)
-    gad = GadDSSToCSVConverter(DSS_DIR / "ieee13_dss" / "IEEE13Nodeckt.dss")
+    old = DSSToCSVConverter(DSS_DIR / "3Bus" / "3Bus.dss")
+    gad = GadDSSToCSVConverter(DSS_FILE)
 
     assert old.dss.Circuit.Name() != gad.dss.Circuit.Name()
     assert len(old.dss.Circuit.AllBusNames()) < len(gad.dss.Circuit.AllBusNames())
