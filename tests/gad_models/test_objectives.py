@@ -9,6 +9,8 @@ from distopf.gad_models import create_lindist_model, create_nl_branchflow_model,
 from distopf.gad_models.common import objectives as obj
 from distopf.gad_models.common.migrate import to_gad_case
 
+from .test_parity_pyomo import start_currents, start_network
+
 HAS_IPOPT = pyo.SolverFactory("ipopt").available(exception_flag=False)
 pytestmark = pytest.mark.skipif(not HAS_IPOPT, reason="ipopt not available")
 
@@ -107,10 +109,17 @@ def test_penalized_objective_with_every_penalty_solves(case):
 
 
 def test_i2r_loss_solves_on_branchflow():
-    """On migrated ieee123_30der: BranchFlow does not converge on the IEEE 13
-    fixture network (in pyomo_models either)."""
+    """On migrated ieee123_30der, started at its LinDist solution: from the
+    default start ipopt does not converge on this case (in pyomo_models
+    either), nor on the IEEE 13 fixture network."""
     legacy = distopf.create_case(distopf.CASES_DIR / "csv" / "ieee123_30der")
-    model = create_nl_branchflow_model(to_gad_case(legacy))
+    gad_case = to_gad_case(legacy)
+    lindist = create_lindist_model(gad_case)
+    obj.set_objective(lindist, obj.loss_objective_rule)
+    solve(lindist, "ipopt", duals=False)
+    model = create_nl_branchflow_model(gad_case)
+    start_network(model, lindist)
+    start_currents(model)
     obj.set_objective(model, obj.loss_objective_i2r_rule)
     solve(model, "ipopt", duals=False)
 
