@@ -8,7 +8,8 @@ OpenDSS read-back values can be compared to the GAD device values.
 Network (same as ``csv_to_dss_converter``)
 ------------------------------------------
 - swing bus        -> circuit Vsource (3-phase, voltage from ``v_a`` or the ``v_a`` schedule)
-- lines/switches   -> Line with R/X matrices (ohms, length 1 km) and line charging cmatrix
+- lines/switches   -> Line with R/X matrices (ohms, length 1 km) and line charging cmatrix;
+                      branches with ``status == "OPEN"`` are left out (out of service)
 - transformers     -> one single-phase Transformer per phase; regulated branches see below
 - center_tap_xfmr  -> single-phase 3-winding Transformer, secondary ``sec.1.0`` / ``sec.0.2``
 - triplex_line     -> 2-conductor Line on nodes 1 and 2 (s1, s2)
@@ -34,7 +35,8 @@ reg_data   Transformer with one winding-2 tap on all    ``<name>``
            its phases (replaces the branch's
            per-phase transformers for those phases)
 load_data  Load; equal per-phase P and Q -> one         ``<name>``, or
-           multi-phase Load, else one single-phase      ``<name>_<phase>``
+           multi-phase Load (on s1s2: one 240 V Load    ``<name>_<phase>``
+           across the legs), else one single-phase
            Load per phase
 ========== ============================================ =======================
 
@@ -74,6 +76,7 @@ import pandas as pd
 from distopf.gad_models.common.case import GadCase
 from distopf.gad_models.common.schema import DEVICE_TABLES
 from distopf.results import PowerFlowResult
+from distopf.utils.topology import closed_branches
 
 PHASE_NODE = {"a": 1, "b": 2, "c": 3, "s1": 1, "s2": 2}
 LOAD_PHASES = ("a", "b", "c", "s1", "s2")
@@ -356,6 +359,8 @@ class _Writer:
 
     def __init__(self, gad_case: GadCase, t: int, setpoints: dict):
         self.case = gad_case
+        # Open switches are out of service, as in the models and FBS.
+        self.branch_data = closed_branches(gad_case.branch_data)
         self.t = t
         self.setpoints = setpoints
         self.schedule = _Schedule(gad_case.schedules, t)
@@ -404,7 +409,7 @@ class _Writer:
             f"bus1={self.bus_name[swing['id']]} mvasc3=1e6 mvasc1=1e6",
         ]
         self.regulators = self.regulator_transformers()
-        for _, row in self.case.branch_data.iterrows():
+        for _, row in self.branch_data.iterrows():
             if row["type"] == "transformer":
                 key = (row["fb"], row["tb"])
                 for transformer in _branch_transformers(
@@ -429,7 +434,7 @@ class _Writer:
 
     def regulator_transformers(self) -> dict[tuple, list[_Transformer]]:
         """Regulator devices as Transformers, by the (fb, tb) ids of their branch."""
-        branch = self.case.branch_data
+        branch = self.branch_data
         branch_key = {
             (self.bus_name[r["fb"]], self.bus_name[r["tb"]]): (r["fb"], r["tb"])
             for _, r in branch[branch["type"] == "transformer"].iterrows()
@@ -584,9 +589,13 @@ class _Writer:
             for group in groups:
                 element = name if len(groups) == 1 else f"{name}_{group[0]}"
                 self.claim("load", element)
+                if sorted(group) == ["s1", "s2"]:  # 240 V: one element across the legs
+                    n_phases, kv = 1, 2 * kv_ln
+                else:
+                    n_phases, kv = len(group), _kv(kv_ln, len(group))
                 self.lines.append(
-                    f"New Load.{element} phases={len(group)} "
-                    f"bus1={bus_name}.{_nodes(group)} kV={_kv(kv_ln, len(group)):.12g} "
+                    f"New Load.{element} phases={n_phases} "
+                    f"bus1={bus_name}.{_nodes(group)} kV={kv:.12g} "
                     f"kW={sum(p[ph] for ph in group) * scale:.12g} "
                     f"kvar={sum(q[ph] for ph in group) * scale:.12g} "
                     f"{model} vminpu=0.5 vmaxpu=1.5"
@@ -701,10 +710,9 @@ def _solved_bus_rows(bus: pd.DataFrame, t: int) -> tuple[list[dict], list[dict]]
 
 def _solved_branch_rows(writer: _Writer, t: int) -> dict[str, list[dict]]:
     """Per-unit branch rows (P, Q, current magnitude, current angle) in the FBS layout."""
-    case = writer.case
     bus_v_base = dict(zip(writer.bus["id"], writer.bus["v_ln_base"]))
     tables = {"p": [], "q": [], "i_mag": [], "i_ang": []}
-    for _, row in case.branch_data.sort_values("tb", kind="stable").iterrows():
+    for _, row in writer.branch_data.sort_values("tb", kind="stable").iterrows():
         lead = {
             "fb": row["fb"],
             "tb": row["tb"],

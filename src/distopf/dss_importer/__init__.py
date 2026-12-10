@@ -7,6 +7,14 @@ OpenDSS is EPRI's open-source distribution system simulator.
 Main Classes
 ------------
 DSSToCSVConverter : Convert OpenDSS model to DistOPF CSV format
+GadDSSToCSVConverter : Convert OpenDSS model to a device-level ``GadCase``
+    (see ``distopf/gad_models/readme.md``)
+
+GAD writer and validation chain
+-------------------------------
+gad_case_to_dss, run_opendss_gad : write / solve a ``GadCase`` in OpenDSS
+conversion_error (L1), fbs_vs_opendss (L2), opf_vs_fbs (L3),
+compare_power_flows, PowerFlowError : error metrics of the validation chain
 
 Supported Elements
 ------------------
@@ -47,6 +55,25 @@ distopf.create_case : High-level case creation (auto-detects format)
 """
 
 from .dss_to_csv_converter import DSSToCSVConverter, load_dss_model
+from .gad_csv_to_dss_converter import gad_case_to_dss, run_opendss_gad
 from .gad_dss_to_csv_converter import GadDSSToCSVConverter
+from .validation import (
+    PowerFlowError,
+    compare_power_flows,
+    conversion_error,
+    fbs_vs_opendss,
+    opf_vs_fbs,
+)
 
-__all__ = ["DSSToCSVConverter", "GadDSSToCSVConverter", "load_dss_model"]
+__all__ = [
+    "DSSToCSVConverter",
+    "GadDSSToCSVConverter",
+    "PowerFlowError",
+    "compare_power_flows",
+    "conversion_error",
+    "fbs_vs_opendss",
+    "gad_case_to_dss",
+    "load_dss_model",
+    "opf_vs_fbs",
+    "run_opendss_gad",
+]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import combinations_with_replacement, product
+from math import radians
 from typing import Any
 
 import pandas as pd
@@ -241,6 +242,23 @@ def create_branchflow_components(model: Any, case: GadCase) -> None:
     )
 
 
+def set_current_angles(model: Any, current_angles: pd.DataFrame) -> None:
+    """Set the BranchFlow current angle differences ``d`` from a power flow.
+
+    ``current_angles`` has one row per branch (column ``tb``) and the current
+    angle of each phase in degrees, e.g. ``current_angles`` of an FBS result
+    for one time step. ``d[fb, tb, p1 + p2]`` becomes angle(p1) - angle(p2) in
+    radians. ``d`` starts at 0, which treats all phase currents as in phase, so
+    the mutual-impedance loss and voltage-drop terms are wrong until it is set.
+    The angles are not time-indexed: one set serves every time step.
+    """
+    by_branch = current_angles.set_index("tb")
+    for fb, tb, pair in model.branch_angle_phase_pair_set:
+        phase_1, phase_2 = parse_phases(pair)
+        degrees = by_branch.at[tb, phase_1] - by_branch.at[tb, phase_2]
+        model.d[fb, tb, pair] = radians(degrees)
+
+
 class BFMProvider:
     """Own load parameters, variables, CVR constraints, and signed injections."""
 
@@ -275,4 +293,4 @@ class BFMProvider:
         )
 
 
-__all__ = ["BFMProvider", "create_network_components"]
+__all__ = ["BFMProvider", "create_network_components", "set_current_angles"]

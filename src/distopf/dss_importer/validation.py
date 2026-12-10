@@ -1,27 +1,41 @@
-"""Error harness: how well does a converted case reproduce OpenDSS?
+"""Error harness: the validation chain of the GAD (device-level) models.
 
-``conversion_error`` (L1) converts an OpenDSS model to distopf tables, solves
-the tables with FBS and compares with OpenDSS solving the original model at
-the same time step. Both sides use the same converter bases, so voltages are
-per-unit on the exported nominal bus voltages and flows are per-unit on
-``s_base``.
+Each leg checks one link with a tool validated by the previous leg:
 
-The metrics are deterministic, so errors from two converters on the same
-model can be compared directly.
+* L1 ``conversion_error``: converts an OpenDSS model to distopf tables, solves
+  the tables with FBS and compares with OpenDSS solving the original model at
+  the same time step. Both sides use the same converter bases, so voltages
+  are per-unit on the exported nominal bus voltages and flows are per-unit on
+  ``s_base``.
+* L2 ``fbs_vs_opendss``: FBS on a ``GadCase`` vs OpenDSS on the GAD writer's
+  export of the same case.
+* L3 ``opf_vs_fbs``: a gad_models OPF solution vs FBS replaying its setpoints.
+
+Every leg returns a ``PowerFlowError``. The metrics are deterministic, so
+errors from two converters (or models) on the same case can be compared
+directly.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 
 from distopf.api import Case
 from distopf.dss_importer.dss_to_csv_converter import DSSToCSVConverter
-from distopf.dss_importer.gad_dss_to_csv_converter import open_dss_lines
+from distopf.dss_importer.gad_csv_to_dss_converter import run_opendss_gad
+from distopf.dss_importer.gad_dss_to_csv_converter import (
+    GadDSSToCSVConverter,
+    open_dss_lines,
+)
+from distopf.gad_models.common.case import GadCase
+from distopf.gad_models.common.fbs_case import to_fbs_case
+from distopf.gad_models.common.results import result_setpoints
 from distopf.utils.topology import require_radial
 
 PHASES = ("a", "b", "c", "s1", "s2")
@@ -71,21 +85,27 @@ def conversion_error(
     Controls are switched off in OpenDSS so it keeps the regulator taps and
     capacitor states that the converter exported. OpenDSS is solved in yearly
     mode at ``t * stepsize``, which applies the same load-shape point ``t``
-    that FBS reads from ``case.schedules`` (see ``_solve_opendss_at_step``).
-    """
-    if converter == "gad":
-        raise NotImplementedError("GAD converter not implemented yet")
-    if converter != "old":
-        raise ValueError(f"Unknown converter {converter!r}; use 'old' or 'gad'")
+    that FBS reads from ``case.schedules`` (see ``_convert_at_step``).
 
-    conv = DSSToCSVConverter(dss_file, schedule_steps=t + 1)
-    if open_lines:
-        open_dss_lines(conv.dss, open_lines)
-        conv.update()  # rebuild the tables for the opened topology
-    case = _case_from_converter(conv, t)
+    ``converter="gad"`` converts with ``GadDSSToCSVConverter`` and solves FBS on
+    ``to_fbs_case(gad_case, t)``.
+    """
+    if converter == "old":
+        conv = DSSToCSVConverter(dss_file, schedule_steps=t + 1)
+        if open_lines:
+            open_dss_lines(conv.dss, open_lines)
+        _convert_at_step(conv, t)
+        case = _case_from_converter(conv, t)
+    elif converter == "gad":
+        conv = GadDSSToCSVConverter(
+            dss_file, schedule_steps=t + 1, open_lines=open_lines
+        )
+        _convert_at_step(conv, t)
+        case = to_fbs_case(conv.to_gad_case(), t)
+    else:
+        raise ValueError(f"Unknown converter {converter!r}; use 'old' or 'gad'")
     require_radial(case.branch_data)  # FBS silently gives wrong answers on a mesh
     fbs = case.run_fbs()
-    _solve_opendss_at_step(conv, t)
     ref_p, ref_q = _sending_end_flows(conv, case.branch_data)
     return compare_power_flows(
         fbs.voltages,
@@ -112,8 +132,11 @@ def _case_from_converter(conv: DSSToCSVConverter, t: int) -> Case:
     )
 
 
-def _solve_opendss_at_step(conv: DSSToCSVConverter, t: int) -> None:
-    """Solve the loaded circuit once at load-shape point ``t``.
+def _convert_at_step(conv: DSSToCSVConverter | GadDSSToCSVConverter, t: int) -> None:
+    """Solve the loaded circuit once at load-shape point ``t``, then rebuild the tables.
+
+    Both converters read a Model=3 (voltage-regulating) generator's Q from the
+    current solution, so the tables must come from the solution at ``t``.
 
     A yearly-mode solve first advances time by one step and then applies the
     multiplier at that time, so starting at ``t * stepsize`` uses shape point
@@ -126,7 +149,7 @@ def _solve_opendss_at_step(conv: DSSToCSVConverter, t: int) -> None:
     # Setting the mode resets the step size, so pass it again.
     conv.dss.Text.Command(f"Set mode=yearly stepsize={step_seconds}s number=1")
     conv.dss.Text.Command(f"Set hour=0 sec={t * step_seconds}")
-    conv.dss.Solution.Solve()
+    conv.update()  # one solve at step t, then the tables of that solution
     if not conv.dss.Solution.Converged():
         raise RuntimeError(f"OpenDSS did not converge at step {t}")
 
@@ -235,15 +258,55 @@ def _stack_phases(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------
-# L2 / L3 (later work packages)
+# L2: FBS vs OpenDSS on the GAD writer export; L3: OPF vs FBS replay
 # ----------------------------------------------------------------------
 
 
-def fbs_vs_opendss(gad_case, t: int = 0) -> PowerFlowError:
-    """L2: FBS on a GAD case vs OpenDSS on the GAD CSV->DSS export at step ``t``."""
-    raise NotImplementedError("L2 harness is not implemented yet")
+def fbs_vs_opendss(
+    gad_case: GadCase,
+    t: int = 0,
+    setpoints: Optional[Mapping[str, pd.DataFrame]] = None,
+) -> PowerFlowError:
+    """L2: FBS on ``to_fbs_case(gad_case, t)`` vs OpenDSS on the GAD writer export.
+
+    The writer (``run_opendss_gad``) does not use the GAD -> FBS adapter, so
+    an adapter bug cannot cancel out. ``setpoints`` (as from
+    ``gad_models.result_setpoints``) replace the device values on both sides,
+    which replays an OPF solution in FBS and in OpenDSS.
+    """
+    fbs = to_fbs_case(gad_case, t, setpoints).run_fbs()
+    opendss, _ = run_opendss_gad(gad_case, setpoints=setpoints, t=t)
+    return _compare_results(fbs, opendss)
 
 
-def opf_vs_fbs(gad_case, result) -> PowerFlowError:
-    """L3: OPF voltages and flows vs FBS replay of the OPF setpoints."""
-    raise NotImplementedError("L3 harness is not implemented yet")
+def opf_vs_fbs(gad_case: GadCase, result, t: Optional[int] = None) -> PowerFlowError:
+    """L3: OPF voltages and flows vs FBS replay of the OPF setpoints at step ``t``.
+
+    ``result`` is a solved ``gad_models`` result (``PyoResult``); ``t`` defaults
+    to ``gad_case.start_step``. FBS recomputes the loads (with CVR) and the
+    capacitor injections at its own voltages, as the OPF model does.
+    """
+    t = gad_case.start_step if t is None else t
+    fbs = to_fbs_case(gad_case, t, result_setpoints(result, t)).run_fbs()
+    return compare_power_flows(
+        *(_at_step(frame, t) for frame in (result.voltages, result.p_flow, result.q_flow)),
+        fbs.voltages,
+        fbs.active_power_flows,
+        fbs.reactive_power_flows,
+    )
+
+
+def _at_step(frame: pd.DataFrame, t: int) -> pd.DataFrame:
+    return frame[frame["t"] == t]
+
+
+def _compare_results(result, reference) -> PowerFlowError:
+    """Compare two ``PowerFlowResult``s (single time step) by bus and branch names."""
+    return compare_power_flows(
+        result.voltages,
+        result.active_power_flows,
+        result.reactive_power_flows,
+        reference.voltages,
+        reference.active_power_flows,
+        reference.reactive_power_flows,
+    )

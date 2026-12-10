@@ -15,6 +15,7 @@ from .common.objectives import (
 from .common.power_flow_result import to_power_flow_result
 from .common.results import PyoResult, get_values, get_voltages, result_setpoints
 from .common.solvers import solve
+from .network.bfm import set_current_angles
 
 __all__ = [
     "PyoResult",
@@ -26,6 +27,7 @@ __all__ = [
     "loss_objective_rule",
     "none_rule",
     "result_setpoints",
+    "set_current_angles",
     "set_objective",
     "solve",
     "substation_cost_objective_rule",
