@@ -18,8 +18,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import distopf as opf
 from distopf.fbs import FBS, fbs_solve
 from distopf.gad_models.common.fbs_case import to_fbs_case
+from distopf.gad_models.common.migrate import to_gad_case
+from tests.gad_models.conftest import device_table
 
 TAP_STEP = 0.2 / 32
 
@@ -58,6 +61,59 @@ def cap_at(case, name):
 def taps(case):
     row = case.reg_data.set_index("tb").loc[3]
     return [row["tap_a"], row["tap_b"], row["tap_c"]]
+
+
+def triplex_case_with_loads(*loads: dict):
+    """Migrated triplex_pv case whose only loads are ``loads`` (all on ``loadbus``)."""
+    gad = to_gad_case(opf.create_case(opf.CASES_DIR / "csv" / "triplex_pv"))
+    defaults = dict(bus_name="loadbus", cvr_p=0.0, cvr_q=0.0, status="variable")
+    gad.load_data = device_table("load_data", [{**defaults, **row} for row in loads])
+    for kind in "pq":
+        for phase in ("a", "b", "c", "s1", "s2"):
+            gad.load_data[f"{kind}_{phase}"] = gad.load_data[f"{kind}_{phase}"].fillna(0.0)
+    return gad
+
+
+class TestTriplexLoads:
+    """A load on s1s2 with equal halves is a 240 V load (as the GAD converter writes one)."""
+
+    def test_equal_halves_on_s1s2_are_one_240v_load(self):
+        gad = triplex_case_with_loads(
+            dict(device_name="load.dryer", phases="s1s2", p_s1=0.002, p_s2=0.002,
+                 q_s1=0.0005, q_s2=0.0005, cvr_p=1.0, cvr_q=2.0),
+            dict(device_name="load.lamp", phases="s1", p_s1=0.001, q_s1=0.0002),
+        )
+        case = to_fbs_case(gad, 0)
+        assert load_at(case, "loadbus", "s1s2") == pytest.approx((0.004, 0.001))
+        assert load_at(case, "loadbus", "s1") == pytest.approx((0.001, 0.0002))
+        assert load_at(case, "loadbus", "s2") == pytest.approx((0.0, 0.0))
+        assert cvr_at(case, "loadbus", "s1s2") == pytest.approx((1.0, 2.0))
+        assert cvr_at(case, "loadbus", "s1") == pytest.approx((0.0, 0.0))
+
+    def test_unequal_halves_on_s1s2_stay_on_the_legs(self):
+        gad = triplex_case_with_loads(
+            dict(device_name="load.mixed", phases="s1s2", p_s1=0.003, p_s2=0.002,
+                 q_s1=0.0005, q_s2=0.0005),
+        )
+        case = to_fbs_case(gad, 0)
+        assert load_at(case, "loadbus", "s1") == pytest.approx((0.003, 0.0005))
+        assert load_at(case, "loadbus", "s2") == pytest.approx((0.002, 0.0005))
+        assert load_at(case, "loadbus", "s1s2") == pytest.approx((0.0, 0.0))
+
+    def test_240v_load_solves_like_the_legacy_s1s2_load(self):
+        lamp = dict(device_name="load.lamp", phases="s1", p_s1=0.001, q_s1=0.0002)
+        dryer = dict(device_name="load.dryer", phases="s1s2", p_s1=0.002,
+                     p_s2=0.002, q_s1=0.0005, q_s2=0.0005)
+        legacy = to_fbs_case(triplex_case_with_loads(lamp), 0)
+        loadbus = legacy.bus_data["name"] == "loadbus"
+        legacy.bus_data.loc[loadbus, ["pl_s1s2", "ql_s1s2"]] = [0.004, 0.001]
+
+        def secondary_voltages(case):
+            return fbs_solve(case).voltages.set_index("id")[["s1", "s2"]].to_numpy()
+
+        actual = secondary_voltages(to_fbs_case(triplex_case_with_loads(lamp, dryer), 0))
+        expected = secondary_voltages(legacy)
+        assert np.allclose(actual, expected, rtol=0, atol=1e-12, equal_nan=True)
 
 
 class TestLoads:
