@@ -172,7 +172,11 @@ class RegulatorProvider:
             model.tap_set,
             initialize={key: value**2 for key, value in ratios.items()},
         )
-        model.reg_big_m = pyo.Param(initialize=1e3)
+        # Must exceed |v2_reg - tap_ratio_k^2 * v2| for every unselected tap,
+        # i.e. (r_max^2 - r_min^2) * v_max^2: 0.4 * 1.05^2 = 0.44 for the usual
+        # 0.9-1.1 ratio range. 10 is valid for any realistic case; a much larger
+        # M (1e3 before) only makes the problem worse-scaled.
+        model.reg_big_m = pyo.Param(initialize=10.0)
         model.reg_max_tap_change = {
             d: int(row.max_tap_change)
             for d, row in rows.items()
