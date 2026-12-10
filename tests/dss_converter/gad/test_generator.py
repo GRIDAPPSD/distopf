@@ -110,13 +110,30 @@ def test_three_phase_total_is_not_split_per_phase(tmp_path, gad_devices_dss):
     assert row["s_max"] == pytest.approx(330e3 / S_BASE)
 
 
-def test_model_3_raises(tmp_path, gad_devices_dss):
-    with pytest.raises(ValueError, match=r"generator\.gv.*[Mm]odel"):
-        convert(
-            "New Generator.gv phases=3 bus1=n4 kV=4.16 kW=100 kvar=20 model=3",
+def test_model_3_is_q_controlled_with_solved_q_and_v_set(tmp_path, gad_devices_dss):
+    with pytest.warns(UserWarning, match=r"generator\.gv.*Model=3"):
+        conv = convert(
+            "New Generator.gv phases=3 bus1=n4 kV=4.16 kW=100 kvar=20 kVA=200 "
+            "model=3 Vpu=1.01 Maxkvar=150 Minkvar=-150",
             tmp_path,
             gad_devices_dss,
         )
+    row = conv.gen_data.set_index("device_name").loc["generator.gv"]
+    assert row["control_variable"] == "Q"
+    assert row["p"] == pytest.approx(100e3 / S_BASE)
+    assert row["q_min"] == pytest.approx(-150e3 / S_BASE)
+    assert row["q_max"] == pytest.approx(150e3 / S_BASE)
+    # q is what OpenDSS solved for while holding the voltage, not kvar=20.
+    conv.dss.Circuit.SetActiveElement("Generator.gv")
+    solved_kvar = -sum(conv.dss.CktElement.Powers()[1::2])
+    assert row["q"] == pytest.approx(solved_kvar * 1e3 / S_BASE)
+    assert row["q"] != pytest.approx(20e3 / S_BASE, abs=1e-4)
+    v_ln_base = conv.bus_data.set_index("name").loc["n4", "v_ln_base"]
+    assert row["v_set"] == pytest.approx(1.01 * 4160 / np.sqrt(3) / v_ln_base)
+
+
+def test_regular_generators_have_no_v_set(converter):
+    assert converter.gen_data["v_set"].isna().all()
 
 
 def test_one_element_delta_gets_equal_split_and_warns(tmp_path, gad_devices_dss):

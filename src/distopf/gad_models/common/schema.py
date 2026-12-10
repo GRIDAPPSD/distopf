@@ -7,6 +7,10 @@ Conventions: per-unit on ``s_base``; device powers are totals, split equally
 over ``phases`` (``load_data`` is the exception and stores per-phase values).
 ``device_name`` is unique within a table and equals the lowercase OpenDSS full
 name, ``"<class>.<name>"``.
+
+``gen_data.v_set`` is the voltage setpoint (pu of the bus ``v_ln_base``) of a
+voltage-regulating generator (OpenDSS ``Model=3``) and blank otherwise. It is
+informational: the models do not enforce it.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ GEN_COLUMNS = [
     "q_min",
     "q_max",
     "control_variable",
+    "v_set",
     "gen_shape",
     "cost",
 ]
