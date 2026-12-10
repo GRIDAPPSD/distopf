@@ -5,7 +5,7 @@ import pytest
 
 from distopf.gad_models.common.factory import create_lindist_model, create_model
 from distopf.gad_models.common.power_flow_result import to_power_flow_result
-from distopf.gad_models.common.results import PyoResult, get_values_tidy_3ph
+from distopf.gad_models.common.results import PyoResult, get_values_tidy
 from distopf.gad_models.devices.load import LoadProvider
 from distopf.gad_models.network.bfm import BFMProvider
 
@@ -63,7 +63,7 @@ def test_result_extraction_preserves_devices_and_aggregates_loads(gad_case, tmp_
     model.p_pv["pvsystem.pv1", 0].set_value(0.3)
 
     raw = PyoResult(model, results=None)
-    tidy = get_values_tidy_3ph(model.p_load)
+    tidy = get_values_tidy(model.p_load)
     assert set(tidy["device_name"]) == {"load.l1", "load.l2", "load.l3"}
     assert raw.p_pv.loc[raw.p_pv["t"] == 0, "value"].iloc[0] == pytest.approx(0.3)
     assert raw.p_pv["name"].iloc[0] == "675"
