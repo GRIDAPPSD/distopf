@@ -87,9 +87,6 @@ def find_unconstrained_bus_phases(
     return pd.DataFrame(records, columns=["id", "name", "phase", "incoming_phases"])
 
 
-__all__ = ["find_unconstrained_bus_phases"]
-
-
 def is_open(status: object) -> bool:
     """True for a branch ``status`` of "OPEN" (out of service)."""
     return str(status).strip().upper() == "OPEN"
@@ -134,3 +131,11 @@ def require_radial(branch_data: pd.DataFrame) -> None:
             f"{', '.join(closing)}. Open one branch of each loop (e.g. a normally "
             "open tie switch that the model defines as closed) with open_lines."
         )
+
+
+__all__ = [
+    "closed_branches",
+    "find_unconstrained_bus_phases",
+    "is_open",
+    "require_radial",
+]
