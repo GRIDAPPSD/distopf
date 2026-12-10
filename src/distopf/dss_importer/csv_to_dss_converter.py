@@ -525,10 +525,10 @@ def _complex_pairs(flat) -> np.ndarray:
     return values[0::2] + 1j * values[1::2]
 
 
-def _element_terminal(element: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _element_terminal(
+    dss: Any, element: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Voltage (V), current (A) and power (kVA) of every conductor of ``element``."""
-    from opendssdirect import dss
-
     dss.Circuit.SetActiveElement(element)
     return (
         _complex_pairs(dss.CktElement.Voltages()),
@@ -538,7 +538,7 @@ def _element_terminal(element: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]
 
 
 def _branch_values(
-    row: pd.Series, bus_v_base: dict
+    dss: Any, row: pd.Series, bus_v_base: dict
 ) -> dict[str, tuple[complex, complex]]:
     """Per-unit (power, current) entering each phase of one branch, by phase name.
 
@@ -551,7 +551,7 @@ def _branch_values(
     name = f"{row['name']}_{int(row['fb'])}_{int(row['tb'])}"
     values = {}
     if row["type"] == "center_tap_xfmr":
-        v, i, _ = _element_terminal(f"Transformer.{name}")
+        v, i, _ = _element_terminal(dss, f"Transformer.{name}")
         i_base = s_base / bus_v_base[row["tb"]]
         v_primary = v[0] / bus_v_base[row["fb"]]
         i_s1, i_s2 = -i[2] / i_base, -i[5] / i_base
@@ -567,17 +567,17 @@ def _branch_values(
         elements = [(f"Line.{name}", _split_phases(row["phases"]))]
     i_base = s_base / bus_v_base[row["tb"]]
     for element, phases in elements:
-        _, i, s = _element_terminal(element)
+        _, i, s = _element_terminal(dss, element)
         terminal_2 = len(i) // 2
         for k, phase in enumerate(phases):
             values[phase] = (s[k] * 1e3 / s_base, -i[terminal_2 + k] / i_base)
     return values
 
 
-def _solved_bus_rows(bus: pd.DataFrame, t: int) -> tuple[list[dict], list[dict]]:
+def _solved_bus_rows(
+    dss: Any, bus: pd.DataFrame, t: int
+) -> tuple[list[dict], list[dict]]:
     """Per-unit voltage magnitude and angle (degrees) rows of the solved circuit."""
-    from opendssdirect import dss
-
     magnitudes, angles = [], []
     secondary = bus["phases"].astype(str).str.contains("s").to_numpy()
     for (i, name), is_sec in zip(bus[["id", "name"]].values, secondary):
@@ -597,7 +597,7 @@ def _solved_bus_rows(bus: pd.DataFrame, t: int) -> tuple[list[dict], list[dict]]
     return magnitudes, angles
 
 
-def _solved_branch_rows(case: Case, t: int) -> dict[str, list[dict]]:
+def _solved_branch_rows(dss: Any, case: Case, t: int) -> dict[str, list[dict]]:
     """Per-unit branch rows (P, Q, current magnitude, current angle) in the FBS layout."""
     bus = case.bus_data
     bus_v_base = dict(zip(bus["id"], bus["v_ln_base"]))
@@ -612,7 +612,7 @@ def _solved_branch_rows(case: Case, t: int) -> dict[str, list[dict]]:
             "t": t,
         }
         out = {key: {**lead, **dict.fromkeys(PHASE_NODE, np.nan)} for key in tables}
-        for phase, (power, current) in _branch_values(row, bus_v_base).items():
+        for phase, (power, current) in _branch_values(dss, row, bus_v_base).items():
             out["p"][phase] = power.real
             out["q"][phase] = power.imag
             out["i_mag"][phase] = abs(current)
@@ -622,11 +622,9 @@ def _solved_branch_rows(case: Case, t: int) -> dict[str, list[dict]]:
     return tables
 
 
-def _kva_by_node(element: str) -> dict[int, complex]:
+def _kva_by_node(dss: Any, element: str) -> dict[int, complex]:
     """Terminal-1 power (kW + j kvar into the element) at each non-ground node."""
-    from opendssdirect import dss
-
-    _, _, power = _element_terminal(element)
+    _, _, power = _element_terminal(dss, element)
     n_conductors = dss.CktElement.NumConductors()
     nodes = dss.CktElement.NodeOrder()[:n_conductors]
     return {n: p for n, p in zip(nodes, power[:n_conductors]) if n != 0}
@@ -648,14 +646,12 @@ def _drop_empty_secondary(table: Optional[pd.DataFrame]) -> Optional[pd.DataFram
     return table.drop(columns=empty)
 
 
-def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
+def _solved_device_rows(dss: Any, case: Case, t: int) -> dict[str, list[dict]]:
     """Per-unit generator, load, capacitor and battery rows read from the solved circuit.
 
     Generation and capacitor/battery injections are positive when injecting power
     (OpenDSS reports them as negative power into the element).
     """
-    from opendssdirect import dss
-
     bus = case.bus_data
     existing = {name.lower() for name in dss.Circuit.AllElementNames()}
     kva_base = dict(zip(bus["id"], bus["s_base"] / 1e3))
@@ -666,7 +662,7 @@ def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
     }
 
     def element_kva(element: str) -> complex:
-        return sum(_kva_by_node(element).values()) if element.lower() in existing else 0
+        return sum(_kva_by_node(dss, element).values()) if element.lower() in existing else 0
 
     for _, gen in case.gen_data.iterrows():
         phases = _split_phases(gen["phases"])
@@ -713,10 +709,8 @@ def _solved_device_rows(case: Case, t: int) -> dict[str, list[dict]]:
     return tables
 
 
-def _solved_battery_rows(case: Case, t: int) -> dict[str, list[dict]]:
+def _solved_battery_rows(dss: Any, case: Case, t: int) -> dict[str, list[dict]]:
     """Per-unit battery P and Q (positive discharging) read from the solved circuit."""
-    from opendssdirect import dss
-
     tables = {"p_bat": [], "q_bat": []}
     if case.bat_data is None:
         return tables
@@ -728,7 +722,7 @@ def _solved_battery_rows(case: Case, t: int) -> dict[str, list[dict]]:
         phases = _split_phases(bat.get("phases", "abc"))
         power = {}
         if f"storage.{bat['name']}".lower() in existing:
-            kva = _kva_by_node(f"Storage.{bat['name']}")
+            kva = _kva_by_node(dss, f"Storage.{bat['name']}")
             power = {node_phase[n]: -v / kva_base[bat["id"]] for n, v in kva.items()}
         lead = {"id": bat["id"], "name": bus_name[bat["id"]], "t": t}
         tables["p_bat"].append(
@@ -740,10 +734,8 @@ def _solved_battery_rows(case: Case, t: int) -> dict[str, list[dict]]:
     return tables
 
 
-def _solved_regulator_rows(case: Case, t: int) -> dict[str, list[dict]]:
+def _solved_regulator_rows(dss: Any, case: Case, t: int) -> dict[str, list[dict]]:
     """Winding-2 tap ratios and tap positions of the regulators in the solved circuit."""
-    from opendssdirect import dss
-
     tables = {"tap_ratios": [], "reg_taps": []}
     if case.reg_data is None or not len(case.reg_data):
         return tables
@@ -780,8 +772,10 @@ def run_opendss(case: Case, opf_result: Any = None) -> PowerFlowResult:
     states and regulator tap ratios and positions. MPSSD port setpoints are not
     returned.
     """
-    from opendssdirect import dss
+    from opendssdirect import dss as global_dss
 
+    # Private OpenDSS instance, so other circuits loaded in the process are untouched.
+    dss = global_dss.NewContext()
     frames = _opf_frames(opf_result)
     times = _replay_times(case, [f for n, f in frames.items() if n != "voltages"])
     rows: dict[str, list[dict]] = {}
@@ -792,14 +786,14 @@ def run_opendss(case: Case, opf_result: Any = None) -> PowerFlowResult:
             dss.Text.Command("Clear")
             dss.Text.Command(f"Redirect {path}")
             converged = converged and bool(dss.Solution.Converged())
-            magnitudes, angles = _solved_bus_rows(case.bus_data, t)
+            magnitudes, angles = _solved_bus_rows(dss, case.bus_data, t)
             step = {
                 "voltages": magnitudes,
                 "voltage_angles": angles,
-                **_solved_branch_rows(case, t),
-                **_solved_device_rows(case, t),
-                **_solved_battery_rows(case, t),
-                **_solved_regulator_rows(case, t),
+                **_solved_branch_rows(dss, case, t),
+                **_solved_device_rows(dss, case, t),
+                **_solved_battery_rows(dss, case, t),
+                **_solved_regulator_rows(dss, case, t),
             }
             for name, step_rows in step.items():
                 rows.setdefault(name, []).extend(step_rows)
