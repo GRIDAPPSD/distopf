@@ -8,9 +8,8 @@
   at least the pyomo loss, and equal when pyomo's generators are ``balanced``.
 * Switched capacitors and regulator taps: GAD devices switch all phases
   together, so the GAD objective is at least the pyomo objective.
-* Batteries: GAD's SOC equation divides the energy by ``energy_capacity`` and
-  pyomo_models' does not, so the batteries are compared with
-  ``energy_capacity = 1``, where the two agree.
+* Batteries: both models keep SOC as a fraction of ``energy_capacity``, so
+  the dispatch and SOC match.
 """
 
 from __future__ import annotations
@@ -223,11 +222,10 @@ def test_q_control_matches_pyomo_balanced_generators(formulation):
     assert (gad_case.gen_data.phases == "abc").all()
     case.gen_data["balanced"] = True
 
-    def drop_redundant_balance(model):
-        # P is fixed in Q control, so pyomo's equal-P constraints and P limits
-        # (lower == upper) repeat gen_constant_p; ipopt then stops with "too
-        # few degrees of freedom".
-        model.gen_balanced_p.deactivate()
+    def drop_redundant_p_limits(model):
+        # P is fixed at p_available in Q control and p_available < s_max, so
+        # pyomo's upper P limit is active at the same value as gen_constant_p.
+        # With that duplicate active constraint ipopt stops (termination "other").
         model.gen_p_limits.deactivate()
 
     pyomo_result, gad_result = solve_both(
@@ -235,7 +233,7 @@ def test_q_control_matches_pyomo_balanced_generators(formulation):
         formulation,
         SCALED_LOSS[formulation],
         gad_case=gad_case,
-        prepare_pyomo=drop_redundant_balance,
+        prepare_pyomo=drop_redundant_p_limits,
     )
     assert gad_result.objective_value == pytest.approx(
         pyomo_result.objective_value, rel=1e-6
@@ -259,7 +257,11 @@ def test_q_control_matches_pyomo_balanced_generators(formulation):
     ids=["caps", "regs", "caps+regs"],
 )
 def test_mixed_integer_ganged_is_at_least_pyomo(options):
-    case = fixed_devices(legacy_case("ieee123_30der"))
+    """With the case's own 0.95-1.05 pu limits. With the loose limits of
+    ``legacy_case`` the objective pulls the voltages far down, the big-M tap
+    relaxation is weak and HiGHS does not finish the tap MILPs in minutes
+    (pyomo_models and gad_models alike)."""
+    case = fixed_devices(distopf.create_case(distopf.CASES_DIR / "csv" / "ieee123_30der"))
     pyomo_result, gad_result = solve_both(
         case,
         "lindist",
@@ -278,10 +280,9 @@ def test_mixed_integer_ganged_is_at_least_pyomo(options):
 
 @needs_ipopt
 @pytest.mark.parametrize("formulation", ["lindist", "branchflow"])
-def test_batteries_match_pyomo_with_unit_energy_capacity(formulation):
+def test_batteries_match_pyomo(formulation):
     case = legacy_case("ieee123_30der", n_steps=4)
     case.gen_data["control_variable"] = ""
-    case.bat_data["energy_capacity"] = 1.0
     # Losses are strictly convex in the flows, so the battery dispatch is unique.
     pyomo_result, gad_result = solve_both(case, formulation, SCALED_LOSS[formulation])
     assert gad_result.objective_value == pytest.approx(
