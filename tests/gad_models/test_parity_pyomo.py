@@ -76,6 +76,7 @@ def fixed_devices(case: distopf.Case) -> distopf.Case:
 
 
 NETWORK_VARIABLES = ("v2", "p_flow", "q_flow", "l_flow", "v2_reg")
+BATTERY_VARIABLES = ("p_bat", "q_bat", "p_charge", "p_discharge", "soc")
 # GAD device variables and the equality constraint that fixes them (same index).
 DEFINED_BY = (
     ("p_gen", "gen_constant_p"),
@@ -88,15 +89,34 @@ DEFINED_BY = (
 )
 
 
-def start_network(target, source) -> None:
-    """Start ``target``'s network variables at ``source``'s values."""
-    for name in NETWORK_VARIABLES:
+def start_network(target, source, names=NETWORK_VARIABLES) -> None:
+    """Start ``target``'s variables ``names`` at ``source``'s values (same indices)."""
+    for name in names:
         if not (hasattr(target, name) and hasattr(source, name)):
             continue
         values = getattr(source, name)
         for index, var in getattr(target, name).items():
             if index in values:
                 var.value = values[index].value
+
+
+def start_batteries(gad_model, pyomo_model) -> None:
+    """Start GAD battery totals at pyomo_models' values.
+
+    Both models list the batteries in ``bat_data`` row order; pyomo's
+    per-phase ``p_bat``/``q_bat`` are summed into the GAD device totals.
+    """
+    pairs = list(zip(gad_model.bat_set, pyomo_model.bat_set, strict=True))
+    for gad_device, pyomo_device in pairs:
+        phases = pyomo_model.bat_phases_by_device[pyomo_device]
+        for t in gad_model.time_set:
+            for name in ("p_bat", "q_bat"):
+                pyomo_var = getattr(pyomo_model, name)
+                total = sum(pyomo_var[pyomo_device, ph, t].value for ph in phases)
+                getattr(gad_model, name)[gad_device, t].value = total
+            for name in ("p_charge", "p_discharge", "soc"):
+                value = getattr(pyomo_model, name)[pyomo_device, t].value
+                getattr(gad_model, name)[gad_device, t].value = value
 
 
 def start_currents(model) -> None:
@@ -137,6 +157,9 @@ def solve_both(
     off-diagonal currents free) and ipopt does not converge on ieee123_30der
     from its default start, so pyomo's BranchFlow starts at its LinDist
     solution and the GAD BranchFlow at pyomo's solution: GAD must stay there.
+    The batteries start there too: from the default battery start (P = 0,
+    SOC = 0.5) next to a solved network, ipopt fails on pyomo_models'
+    BranchFlow ("Error in step computation").
     """
     pyomo_factory, gad_factory = FORMULATIONS[formulation]
     gad_case = to_gad_case(case) if gad_case is None else gad_case
@@ -149,13 +172,14 @@ def solve_both(
         pyomo_models.set_objective(lindist, LOSS["lindist"])
         prepare_pyomo(lindist)
         pyomo_models.solve(lindist, solver, duals=False)
-        start_network(pyomo_model, lindist)
+        start_network(pyomo_model, lindist, NETWORK_VARIABLES + BATTERY_VARIABLES)
         start_currents(pyomo_model)
     pyomo_result = pyomo_models.solve(pyomo_model, solver, duals=False)
     gad_model = gad_factory(gad_case, **options)
     gad_models.set_objective(gad_model, objective)
     if formulation == "branchflow":
         start_network(gad_model, pyomo_model)
+        start_batteries(gad_model, pyomo_model)
         start_fixed_devices(gad_model)
     return pyomo_result, gad_models.solve(gad_model, solver, duals=False)
 
@@ -319,6 +343,12 @@ def test_end_to_end(request, source, formulation):
     )
     model = FORMULATIONS[formulation][1](gad_case)
     gad_models.set_objective(model, gad_models.common.objectives.loss_objective_auto_rule)
+    if formulation == "branchflow":  # same start as solve_both (see there)
+        lindist = gad_models.create_lindist_model(gad_case)
+        gad_models.set_objective(lindist, LOSS["lindist"])
+        gad_models.solve(lindist, "ipopt", duals=False)
+        start_network(model, lindist, NETWORK_VARIABLES + BATTERY_VARIABLES)
+        start_currents(model)
     result = gad_models.solve(model, "ipopt", duals=True)
     pfr = gad_models.to_power_flow_result(result, gad_case, solver="ipopt")
     assert pfr.voltages is not None
