@@ -1,4 +1,5 @@
 from pathlib import Path
+import copy
 import functools
 import logging
 import warnings
@@ -25,6 +26,40 @@ from distopf.utils.input_handlers import (
     handle_bat_input,
     handle_schedules_input,
 )
+
+
+# =============================================================================
+# Device control modes
+# =============================================================================
+
+CONTROL_MODES = ("", "P", "Q", "PQ")
+
+_CONTROL_VARIABLE_DEPRECATION = (
+    "control_variable is deprecated. It sets the control mode of generators "
+    "only (batteries keep bat_data.control_variable) and permanently changes "
+    "case.gen_data. Use run_opf(gen_control=..., bat_control=...) to set modes "
+    "for one run, or case.modify(gen_control=..., bat_control=...) to change "
+    "the case."
+)
+
+
+_BOTH_CONTROLS_ERROR = "Pass gen_control or the deprecated control_variable, not both."
+
+
+def _control_mode(value: str, name: str) -> str:
+    """Return ``value`` as one of CONTROL_MODES (case-insensitive) or raise."""
+    mode = value.strip().upper()
+    if mode not in CONTROL_MODES:
+        raise ValueError(f"{name} must be one of '', 'P', 'Q', 'PQ'; got {value!r}")
+    return mode
+
+
+def _with_control_column(data: pd.DataFrame, value: str, name: str) -> pd.DataFrame:
+    """Return a copy of a device table with every row set to control mode ``value``."""
+    mode = _control_mode(value, name)
+    data = data.copy()
+    data["control_variable"] = mode
+    return data
 
 
 # =============================================================================
@@ -630,6 +665,8 @@ class Case:
         raw_result: bool = False,
         duals: bool = False,
         verbose: bool = False,
+        gen_control: Optional[str] = None,
+        bat_control: Optional[str] = None,
         **kwargs,
     ):
         """
@@ -651,11 +688,9 @@ class Case:
               objectives need ``target=``: a number, or three per-phase values)
             - matrix_bess: as matrix, plus "loss_batt" and "none"
         control_variable : str, optional
-            Control variable for generators. Options:
-            - None or "": No control (power flow only)
-            - "P": Control active power
-            - "Q": Control reactive power
-            - "PQ": Control both
+            Deprecated; use ``gen_control``. Sets the control mode of every
+            generator (not batteries) and permanently changes
+            ``case.gen_data``.
         control_regulators : bool, default False
             Enable mixed-integer regulator tap optimization
         control_capacitors : bool, default False
@@ -689,6 +724,16 @@ class Case:
         verbose : bool, default False
             If True, print diagnostic information about the solve: wrapper
             selection, schedule multiplier summaries, and timing.
+        gen_control : {"", "P", "Q", "PQ"}, optional
+            Control mode for every generator, for this run only (the case is
+            not changed). None keeps each row's ``gen_data.control_variable``.
+            "" fixes P and Q; "P" optimizes P up to the available ``p``
+            (curtailment); "Q" optimizes Q; "PQ" optimizes both.
+        bat_control : {"", "P", "Q", "PQ"}, optional
+            Control mode for every battery, for this run only. None keeps each
+            row's ``bat_data.control_variable`` (missing column means "P").
+            "" fixes P and Q at ``bat_data.p``/``q``; "P" optimizes
+            charge/discharge; "Q" optimizes Q; "PQ" optimizes both.
         **kwargs
             Additional arguments passed to solver (e.g., target, error_percent, solver)
 
@@ -707,11 +752,19 @@ class Case:
 
                 objective = resolve_objective_alias(objective)
 
+            if control_variable is not None:
+                warnings.warn(
+                    _CONTROL_VARIABLE_DEPRECATION, DeprecationWarning, stacklevel=3
+                )
+                if gen_control is not None:
+                    raise ValueError(_BOTH_CONTROLS_ERROR)
+
             logger.info(
-                "Running OPF: objective=%s, control_variable=%s, "
+                "Running OPF: objective=%s, gen_control=%s, bat_control=%s, "
                 "wrapper=%s, formulation=%s, n_steps=%d, start_step=%d",
                 objective,
-                control_variable,
+                gen_control if control_variable is None else control_variable,
+                bat_control,
                 wrapper,
                 formulation,
                 self.n_steps,
@@ -730,9 +783,9 @@ class Case:
             )
             kwargs.update(extra_kwargs)
 
-            wrapper_obj = wrapper_cls(self)
+            wrapper_obj = wrapper_cls(self._with_controls(gen_control, bat_control))
 
-            # Set control variable if specified (updates gen_data)
+            # Deprecated behavior, kept as is: permanently changes self.gen_data.
             if control_variable is not None:
                 wrapper_obj.set_control_variable(control_variable)
 
@@ -1040,6 +1093,8 @@ class Case:
         v_max: Optional[float] = None,
         cvr_p: Optional[float] = None,
         cvr_q: Optional[float] = None,
+        gen_control: Optional[str] = None,
+        bat_control: Optional[str] = None,
     ) -> "Case":
         """
         Modify case parameters in-place and return self for chaining.
@@ -1051,7 +1106,7 @@ class Case:
         gen_mult : float, optional
             Multiply all generator outputs and ratings by this factor
         control_variable : str, optional
-            Set control variable for all generators: "", "P", "Q", or "PQ"
+            Deprecated; use ``gen_control``.
         v_swing : float, optional
             Set swing bus voltage (per-unit)
         v_min : float, optional
@@ -1062,6 +1117,11 @@ class Case:
             Set CVR factor for active power loads
         cvr_q : float, optional
             Set CVR factor for reactive power loads
+        gen_control : {"", "P", "Q", "PQ"}, optional
+            Set ``gen_data.control_variable`` for every generator. See
+            ``run_opf`` for what each mode does.
+        bat_control : {"", "P", "Q", "PQ"}, optional
+            Set ``bat_data.control_variable`` for every battery.
 
         Returns
         -------
@@ -1074,11 +1134,19 @@ class Case:
         >>> case.modify(load_mult=1.2, v_min=0.95, v_max=1.05)
         >>> v, pf = case.run_pf()
         """
+        if control_variable is not None:
+            warnings.warn(
+                _CONTROL_VARIABLE_DEPRECATION, DeprecationWarning, stacklevel=2
+            )
+            if gen_control is not None:
+                raise ValueError(_BOTH_CONTROLS_ERROR)
+            gen_control = control_variable
         modify_case(
             self,
             load_mult=load_mult,
             gen_mult=gen_mult,
-            control_variable=control_variable,
+            gen_control=gen_control,
+            bat_control=bat_control,
             v_swing=v_swing,
             v_min=v_min,
             v_max=v_max,
@@ -1086,6 +1154,26 @@ class Case:
             cvr_q=cvr_q,
         )
         return self
+
+    def _with_controls(
+        self, gen_control: Optional[str], bat_control: Optional[str]
+    ) -> "Case":
+        """Return self, or a shallow copy whose device tables use the given modes.
+
+        Only the overridden tables are copied, so this case is never changed.
+        """
+        if gen_control is None and bat_control is None:
+            return self
+        case = copy.copy(self)
+        if gen_control is not None:
+            case.gen_data = _with_control_column(
+                self.gen_data, gen_control, "gen_control"
+            )
+        if bat_control is not None:
+            case.bat_data = _with_control_column(
+                self.bat_data, bat_control, "bat_control"
+            )
+        return case
 
     def copy(self) -> "Case":
         """
@@ -1938,19 +2026,21 @@ def modify_case(
     case: Case,
     load_mult=None,
     gen_mult=None,
-    control_variable=None,
     v_swing=None,
     v_min=None,
     v_max=None,
     cvr_p=None,
     cvr_q=None,
+    gen_control=None,
+    bat_control=None,
 ):
     modifications = {
         key: value
         for key, value in {
             "load_mult": load_mult,
             "gen_mult": gen_mult,
-            "control_variable": control_variable,
+            "gen_control": gen_control,
+            "bat_control": bat_control,
             "v_swing": v_swing,
             "v_min": v_min,
             "v_max": v_max,
@@ -1991,16 +2081,11 @@ def modify_case(
             case.gen_data.loc[:, ["s_s1_max"]] *= gen_mult
         if "s_s2_max" in case.gen_data.columns:
             case.gen_data.loc[:, ["s_s2_max"]] *= gen_mult
-    # Modify control_variable
-    if control_variable is not None and case.gen_data is not None:
-        if control_variable == "":
-            case.gen_data.control_variable = ""
-        if control_variable.upper() == "P":
-            case.gen_data.control_variable = "P"
-        if control_variable.upper() == "Q":
-            case.gen_data.control_variable = "Q"
-        if control_variable.upper() == "PQ":
-            case.gen_data.control_variable = "PQ"
+    # Modify control modes
+    if gen_control is not None:
+        case.gen_data = _with_control_column(case.gen_data, gen_control, "gen_control")
+    if bat_control is not None:
+        case.bat_data = _with_control_column(case.bat_data, bat_control, "bat_control")
 
     # Modify swing voltage
     if v_swing is not None:

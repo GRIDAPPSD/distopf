@@ -26,7 +26,12 @@ from distopf.pyomo_models.common.device_data import (
     cell_text,
 )
 from distopf.pyomo_models.common.model_types import ControlVariable
-from distopf.pyomo_models.devices.battery import _battery_data, validate_bat_data
+from distopf.pyomo_models.devices.battery import (
+    _OCTAGON,
+    _battery_data,
+    _q_range_with_fixed_p,
+    validate_bat_data,
+)
 
 
 def create_battery_parameters(model: Any, case: Any) -> None:
@@ -153,9 +158,12 @@ class BatteryProvider:
             return
         add_battery_power_limits(model)
         add_battery_soc_limits(model)
+        add_battery_q_limits(model)
         circular = getattr(config, "circular_constraints", True) if config else True
         if circular:
             add_circular_battery_constraints_pq_control(model)
+        else:
+            add_battery_octagon_constraints(model)
 
 
 def _device_rating(m: CvxModel, _id) -> float:
@@ -182,6 +190,42 @@ def add_battery_soc_limits(m: CvxModel) -> None:
         return (m.soc_min[_id], m.soc[_id, t], m.soc_max[_id])
 
     add_constraint(m, "battery_soc_limits", (m.bat_set, m.time_set), battery_soc_limits)
+
+
+def add_battery_q_limits(m: CvxModel) -> None:
+    """Per-phase Q bounds for controlled batteries; in Q mode the fixed P uses part of the rating."""
+
+    def rule(m, _id, ph, t):
+        control = m.bat_control_type[_id]
+        if control == ControlVariable.NONE:
+            return SKIP
+        lo = m.q_bat_min[_id, ph]
+        hi = m.q_bat_max[_id, ph]
+        if control == ControlVariable.Q:
+            lo, hi = _q_range_with_fixed_p(m.s_bat_rated[_id, ph], m.p_bat_nom[_id, ph, t], lo, hi)
+        return (lo, m.q_bat[_id, ph, t], hi)
+
+    add_constraint(m, "battery_q_limits", (m.bat_phase_set, m.time_set), rule)
+
+
+def add_battery_octagon_constraints(m: CvxModel) -> None:
+    """Inscribed-octagon approximation of the per-phase rating for PQ-controlled batteries."""
+
+    def make_rule(a: float, b: float):
+        def rule(m, _id, ph, t):
+            if m.bat_control_type[_id] != ControlVariable.PQ:
+                return SKIP
+            return (
+                a * m.p_bat[_id, ph, t] + b * m.q_bat[_id, ph, t]
+                <= m.s_bat_rated[_id, ph]
+            )
+
+        return rule
+
+    for i, (a, b) in enumerate(_OCTAGON, start=1):
+        add_constraint(
+            m, f"bat_octagon_{i}", (m.bat_phase_set, m.time_set), make_rule(a, b)
+        )
 
 
 def add_battery_net_p_bat_constraints(m: CvxModel) -> None:

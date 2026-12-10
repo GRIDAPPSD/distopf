@@ -110,7 +110,7 @@ def _(mo):
 @app.cell
 def _(case_3):
     # Run OPF with curtailment minimization objective
-    case_3.run_opf("curtail_min", control_variable="P")
+    case_3.run_opf("curtail_min", gen_control="P")
     case_3.plot_network()
     return
 

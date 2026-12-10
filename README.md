@@ -77,7 +77,7 @@ result.plot_network().show(renderer="browser")
 import distopf as opf
 case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_30der")
 case.modify(v_max=1.05, v_min=0.95, gen_mult=10)
-result = case.run_opf(objective="curtail_min", control_variable="P")
+result = case.run_opf(objective="curtail_min", gen_control="P")
 result.plot_network().show(renderer="browser")
 ```
 
@@ -175,7 +175,8 @@ DistOPF supports multiple optimization wrappers for solving OPF problems:
 ### Pyomo Wrapper — LinDistFlow (default)
 The default Pyomo wrapper uses the LinDistFlow model (`formulation="lindist"`).
 - **Model**: Linear approximation of power flow equations
-- **Solver**: Pyomo with linear solvers
+- **Solver**: IPOPT by default (`solver=` selects another Pyomo solver)
+- **Devices**: generators, capacitors, regulators and batteries; single- or multi-period
 - **Speed**: Fast, suitable for real-time applications
 - **Accuracy**: Good for systems with small voltage deviations
 
@@ -244,24 +245,67 @@ result = case.run_opf(
 )
 ```
 
-### Matrix BESS Wrapper (Multi-Period with Batteries)
-The `matrix_bess` wrapper supports multi-period (time-series) optimization with battery energy storage.
+### Batteries
+Batteries are modeled by the default Pyomo wrapper (and the CVXPY wrapper) in
+single-period and multi-period runs. Each battery is controlled by its own
+`bat_data.control_variable` ("P" when the column is missing), not by
+`gen_control`; see [Device control modes](#device-control-modes).
 
 ```python
 import distopf as opf
-case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_bat")
-result = case.run_opf(wrapper="matrix_bess", objective="loss")
+
+# Multi-period: 24 one-hour steps
+case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_bat", n_steps=24)
+result = case.run_opf(objective="loss_min")
+result.soc  # fraction of energy_capacity at the end of each step
+
+# Single period: one 5-minute step starting from a measured state of charge
+case = opf.create_case(opf.CASES_DIR / "csv" / "ieee123_30der", delta_t=5 / 60)
+case.bat_data["start_soc"] = [0.54, 0.44]  # fractions of energy_capacity
+result = case.run_opf(objective="voltage_deviation", gen_control="Q")
 ```
 
-#### Wrapper Comparison
-| Feature | Matrix | Matrix BESS | Pyomo |
-|---------|---|---|---|
-| Primary role | Single-period convex LinDistFlow OPF | Multi-period LinDistFlow OPF with batteries and schedules | LinDistFlow, BranchFlow, or SOCP-relaxed BranchFlow |
-| Solver API | SciPy or CVXPY | CVXPY | Pyomo |
-| Default solver path | CVXPY with CLARABEL | CVXPY with CLARABEL | IPOPT |
-| Other supported solver choices | Depends on installed CVXPY/SciPy backends | Depends on installed CVXPY backend | MINLP solvers such as Bonmin/Couenne for supported discrete models |
+The state of charge follows
 
-The default `Case.run_opf()` wrapper is Pyomo unless a `formulation` selects another wrapper. Matrix is intended for fast single-period convex models; Matrix BESS is the time-series/battery backend. Pyomo is the backend for nonlinear BranchFlow, SOCP, Pyomo dual extraction, and its supported discrete formulations. Solver availability depends on the installed backend and model.
+    energy_capacity * (soc[t] - soc[t-1]) = charge_efficiency * delta_t * p_charge
+                                            - delta_t / discharge_efficiency * p_discharge
+
+with `delta_t` in hours and `soc[-1] = start_soc`. A single-period run sees only
+one step, so it does not plan ahead for later steps.
+
+#### Simultaneous charge and discharge
+`p_charge` and `p_discharge` are separate non-negative variables, and the model
+does not stop both from being positive in the same step. Only the net
+`p_discharge - p_charge` reaches the grid, so with efficiencies below 1 an
+overlap burns stored energy without changing the grid injection. A solver uses
+this when it helps the objective (for example, when SOC is at `max_soc` and the
+objective wants the battery to absorb power). It can also return an overlap
+when it costs nothing, because the optimum is not unique. Fixing P (control
+mode "" or "Q") fixes only the net power, so the split, and therefore the
+reported SOC, can still be arbitrary.
+
+After each solve the Pyomo and CVXPY wrappers check for this and issue a
+`UserWarning` that names the worst battery and time step. When you see it, the
+grid-side results (voltages, flows, net battery power) are valid, but
+`p_charge`, `p_discharge` and `soc` are not physically achievable. Options to
+prevent the overlap are listed in [docs/planned_work.md](docs/planned_work.md).
+
+### Legacy Matrix Wrappers
+The `matrix` (single-period) and `matrix_bess` (multi-period with batteries)
+wrappers are kept for backward compatibility only. Use the default Pyomo
+wrapper for new work, including batteries. The matrix wrappers do not accept
+the `device_name`/`bus_name` table format and do not run the input validation
+used by the Pyomo and CVXPY wrappers.
+
+#### Wrapper Comparison
+| Feature | Pyomo (default) | CVXPY | Matrix (legacy) | Matrix BESS (legacy) |
+|---|---|---|---|---|
+| Formulations | LinDistFlow, BranchFlow, SOCP | LinDistFlow, BranchFlow (needs `distopf[nlp]`), SOCP, SDP | Single-period LinDistFlow | Multi-period LinDistFlow |
+| Batteries | Yes | Yes | No | Yes |
+| Default solver | IPOPT | Chosen by CVXPY | CLARABEL | CLARABEL |
+
+`Case.run_opf()` uses the Pyomo wrapper unless `wrapper=` or a `formulation`
+selects another one. Solver availability depends on what is installed.
 
 #### Solver Requirements
 - **IPOPT**: Install via `conda install -c conda-forge ipopt`. On Ubuntu, `apt-get install coinor-libipopt-dev` only installs headers and shared libraries; it does not provide the `ipopt` executable that Pyomo's `SolverFactory("ipopt")` expects.
@@ -303,7 +347,7 @@ print(f"Total energy cost: ${result.objective_value:.2f}")
 
 Core fields include `voltages`/`voltage_magnitudes`, `voltage_angles`, active and reactive power flows, active and reactive generation, and active and reactive loads. FBS results provide `voltage_angles`, `currents`, and `current_angles` (angles are in degrees); these fields can also be present when another backend has computed them.
 
-Battery and device fields include `battery_active_power`, `battery_reactive_power`, `p_charge`, `p_discharge`, and `soc`; regulator/capacitor-related fields include `tap_ratios`, `reg_taps`, `z_caps`, and `u_caps`, where supported by the selected model. `capacitor_reactive_power` is also available for capacitor outputs. Mixed-integer binary details may remain available through `raw_result` rather than the unified result fields.
+Battery and device fields include `battery_active_power`, `battery_reactive_power` (per phase, positive is discharge), `p_charge`, `p_discharge` (device totals), and `soc` (fraction of `energy_capacity`); regulator/capacitor-related fields include `tap_ratios`, `reg_taps`, `z_caps`, and `u_caps`, where supported by the selected model. `capacitor_reactive_power` is also available for capacitor outputs. Mixed-integer binary details may remain available through `raw_result` rather than the unified result fields.
 
 | Field Name | Alias |
 |---|---|
@@ -382,6 +426,27 @@ case = opf.Case(
 > `s1` and `s2`, which are the two 120 V legs of a center-tapped single-phase
 > transformer. `s1s2` refers to the 240 V line-to-line connection across both legs.
 
+### Units and conventions
+
+- **Per unit.** Powers are per unit on `s_base` (VA): `p_pu = p_kW * 1000 / s_base`.
+  The same applies to kvar and kVA. Battery `energy_capacity` is in per-unit
+  hours (`kWh * 1000 / s_base`), and `delta_t` is in hours.
+- **Per phase or per device.** Load columns in `bus_data` (`pl_a`, `ql_a`, ...)
+  and generator columns in `gen_data` (`p_a`, `q_a`, `s_a_max`, ...) are per
+  phase. `bat_data` values (`p`, `q`, `s_max`, `energy_capacity`) are device
+  totals, which the model splits evenly across the battery's phases.
+- **Signs.** Loads are positive for consumption. Generator and battery power is
+  positive for injection into the grid, so negative battery `p` means charging.
+- **State of charge.** `start_soc`, `min_soc`, `max_soc` and the `soc` result
+  are fractions (0 to 1) of `energy_capacity`.
+- **Voltage-dependent loads.** With nonzero `cvr_p`/`cvr_q`, `pl`/`ql` is the load
+  at 1.0 p.u. voltage and the model scales it with voltage. Set them to 0 to
+  treat measured loads as constant power.
+- **Device tables.** `gen_data`, `cap_data` and `bat_data` can use the
+  `device_name`/`bus_name` format or the legacy format keyed by bus `id`. The
+  Pyomo and CVXPY wrappers accept both. Power flow (`run_pf`) and the legacy
+  matrix wrappers need the legacy format.
+
 ### branch_data.csv
 
 - fb: From bus id number
@@ -391,7 +456,7 @@ case = opf.Case(
 - r_s1s1, r_s1s2, r_s2s2: resistance matrix elements (p.u.) for triplex (split-phase) lines
 - x_s1s1, x_s1s2, x_s2s2: reactance matrix elements (p.u.) for triplex (split-phase) lines
 - primary_phase: primary-side phase for center-tap transformer branches (e.g. "a", "b", "c")
-- s_a_max, s_b_max, s_c_max: per-phase apparent power limits (VA)
+- s_a_max, s_b_max, s_c_max: per-phase apparent power limits (p.u.)
 - type: overhead_line, switch, transformer, center_tap_xfmr, etc.
 - name: other name of line
 - status: (for switches) OPEN or CLOSED
@@ -418,32 +483,53 @@ case = opf.Case(
 
 ### gen_data.csv
 
-- id: bus id
-- name: generator name
-- p_a, p_b, p_c: active power output (p.u.)
-- q_a, q_b, q_c: reactive power output (p.u.)
-- s_base: base power (VA)
-- s_a_max, s_b_max, s_c_max: rated maximum apparent power output per 3-phase (VA)
-- p_s1, p_s2: active power output for triplex (split-phase) generators (p.u.)
-- q_s1, q_s2: reactive power output for triplex generators (p.u.)
-- s_s1_max, s_s2_max: rated maximum apparent power for triplex phases (VA)
-- phases: generator phases (e.g. "abc", "s1s2") (this IS implemented)
-- q_a_max, q_b_max, q_c_max: (not implemented) maximum reactive power output (p.u.)
-- q_a_min, q_b_min, q_c_min: (not implemented) minimum reactive power output (p.u.)
+- device_name: unique generator name (legacy format: `id` = bus id, `name` = generator name)
+- bus_name: bus the generator connects to; several generators may share a bus
+- phases: generator phases (e.g. "abc", "a", "s1s2")
+- p_a, p_b, p_c (p_s1, p_s2): available active power per phase (p.u.), before `gen_shape` scaling. Fixed output in control modes "" and "Q"; upper limit in "P" and "PQ".
+- q_a, q_b, q_c (q_s1, q_s2): reactive power setpoint per phase (p.u.); used in control modes "" and "P"
+- s_a_max, s_b_max, s_c_max (s_s1_max, s_s2_max): apparent-power rating per phase (p.u.)
+- q_a_min, q_a_max, ...: reactive power limits per phase (p.u.); default ±s_max
+- control_variable: "", "P", "Q" or "PQ" (see [Device control modes](#device-control-modes))
+- gen_shape: column of `schedules` that scales `p` at each time step (blank uses `PV` when that column exists)
+- cost: cost per unit of active power (default 0)
+- balanced: True to dispatch the same P and Q on all of the generator's phases
 
 ### cap_data.csv
 
-- id: bus id
-- name: capacitor name
-- q_a, q_b, q_c: nominal reactive power (p.u.)
-- phases: capacitor phases (abc string)
+- device_name: unique capacitor name (legacy format: `id` = bus id, `name` = capacitor name)
+- bus_name: bus the capacitor connects to
+- q_a, q_b, q_c (q_s1, q_s2): reactive power per phase at 1.0 p.u. voltage (p.u.); scales with voltage squared
+- phases: capacitor phases (e.g. "abc")
+
+### bat_data.csv
+
+- device_name: unique battery name (legacy format: `id` = bus id, `name` = battery name)
+- bus_name: bus the battery connects to
+- phases: battery phases (e.g. "abc")
+- s_max: apparent-power rating of the whole device (p.u.)
+- energy_capacity: usable energy (p.u. hours)
+- start_soc, min_soc, max_soc: fractions of `energy_capacity` (defaults 0.5, 0, 1)
+- charge_efficiency, discharge_efficiency: in (0, 1] (default 1)
+- control_variable: "", "P", "Q" or "PQ"; "P" when the column is missing (see [Device control modes](#device-control-modes))
+- p, q: device-total setpoints (p.u., positive is discharge). `p` is used in control modes "" and "Q" and ignored in "P"/"PQ"; `q` is used in "" and "P".
+- q_min, q_max: device-total reactive limits (default ±s_max)
+- annual_cycle_limit: validated but not yet used by the model
+
+The OpenDSS importer fills `p`/`q` from the Storage element's solved power (an
+idle unit shows its idling losses as small negative `p`) and `start_soc` from
+`%stored`. Set `start_soc` from measurements when you have them.
 
 ### reg_data.csv
 
-- fb: From bus id number
-- tb: To bus id number
-- name: regulator name 
-- tap_a, tap_b, tap_c: tap position (p.u.) -16 to +16; 0 is no tap change
+- fb, tb: from and to bus id of the regulated branch
+- from_name, to_name: from and to bus names (informational)
+- phases: regulated phases
+- tap_a, tap_b, tap_c: integer tap position in [-num_taps/2, num_taps/2]; 0 is no tap change
+- ratio_min, ratio_max, num_taps: tap range (defaults 0.9, 1.1, 32). The ratio is `1 + tap * (ratio_max - ratio_min) / num_taps`.
+
+Regulator names come from the source model. For example, the EPRI J1 regulator
+transformer `regxfmr_B4874` sits on the branch `b4877` to `b4877reg`.
 
 ## Case and run_opf Options
 
@@ -454,7 +540,7 @@ case = opf.Case(
 | `data_path` | required | Path to CSV directory, `.dss` file, or `.xml` CIM file |
 | `start_step` | `0` | Starting time step for multi-period analysis |
 | `n_steps` | `1` | Number of time steps (`1` = single-period) |
-| `delta_t` | `1.0` | Hours per time step (for battery energy calculations) |
+| `delta_t` | `1.0` | Hours per time step, used in the battery SOC update (e.g. `5/60` for 5-minute steps) |
 | `ignore_schedule` | `False` | If True, ignore schedule data; use multiplier 1.0 everywhere |
 | `ignore_gen` | `False` | If True, remove all generators |
 | `ignore_bat` | `False` | If True, remove all batteries |
@@ -475,6 +561,36 @@ When constructing `Case` directly, pass DataFrames instead of `data_path`:
 | `load_mult` | Scale all loads |
 | `cvr_p` | CVR factor for active power: `cvr_p = (dP/P)/(dV/V)`. ZIP equivalent: `2kz + ki` |
 | `cvr_q` | CVR factor for reactive power: `cvr_q = (dQ/Q)/(dV/V)`. ZIP equivalent: `2kz + ki` |
+| `gen_control` | Set `control_variable` for every generator: `""`, `"P"`, `"Q"` or `"PQ"` |
+| `bat_control` | Set `control_variable` for every battery: `""`, `"P"`, `"Q"` or `"PQ"` |
+| `control_variable` | Deprecated alias of `gen_control` |
+
+### Device control modes
+
+Each generator and battery has a `control_variable` column that decides what
+the OPF may change:
+
+| Mode | Generators | Batteries |
+|---|---|---|
+| `""` | P and Q fixed at `p`/`q` | P and Q fixed at `p`/`q` |
+| `"P"` | P optimized from 0 to the available `p` (curtailment); Q fixed at `q` | Charge/discharge optimized within `s_max`; Q fixed at `q`; input `p` ignored |
+| `"Q"` | P fixed at `p`; Q optimized within the rating left by P | P fixed at `p`; Q optimized within the rating left by P; input `q` ignored |
+| `"PQ"` | P (>= 0) and Q optimized within `s_max` per phase | P (either sign) and Q optimized within `s_max / n_phases` per phase |
+
+Generators and batteries use the same inverter limits; a generator uses only
+the P >= 0 half, while a battery can also absorb P. In every mode except `""`,
+Q is also bounded by `q_min`/`q_max`. In "PQ" mode the rating is a circle, or an
+inscribed octagon when `run_opf(..., circular_constraints=False)`.
+
+Override the modes for one run with `run_opf(gen_control=..., bat_control=...)`.
+The case is not changed. Use `case.modify(gen_control=..., bat_control=...)` to
+change the case itself. The older `control_variable` argument of `run_opf` and
+`modify` still works but is deprecated. It applies only to generators, and in
+`run_opf` it permanently changes `case.gen_data`.
+
+```python
+result = case.run_opf("voltage_deviation", gen_control="Q", bat_control="P")
+```
 
 # OpenDSS Interface
 You may also run using an OpenDSS model file as input.
