@@ -15,7 +15,7 @@ Quick Start:
     >>> result = case.run_pf()
     >>> print(result.voltages.head())
     >>> # OPF also returns a PowerFlowResult
-    >>> result = case.run_opf("loss_min", control_variable="Q")  # OPF
+    >>> result = case.run_opf("loss_min", gen_control="Q")  # OPF
     >>> print(result.summary())
     
 For Pyomo (NLP) workflows:

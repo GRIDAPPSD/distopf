@@ -207,7 +207,7 @@ def run_case(
         solver_kwargs["target"] = target_value
     return case.run_opf(
         objective,
-        control_variable=control_variable,
+        gen_control=control_variable,
         control_capacitors="capacitors" in mi_controls,
         control_regulators="regulators" in mi_controls,
         formulation=formulation,

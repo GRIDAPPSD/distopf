@@ -47,6 +47,7 @@ import pyomo.environ as pyo  # type: ignore
 from distopf.pyomo_models.common.registry import DeviceProvider
 from distopf.pyomo_models.common.data import parse_phases
 from distopf.pyomo_models.common.model_types import ControlVariable
+from distopf.utils.ngon import ngon_line_equations
 from distopf.pyomo_models.common.device_data import (
     TOL,
     NetworkContext,
@@ -80,9 +81,9 @@ _P_FIXED = (ControlVariable.NONE, ControlVariable.Q)
 _Q_FIXED = (ControlVariable.NONE, ControlVariable.P)
 
 # Right half (P >= 0) of an octagon inscribed in the rating circle:
-# coefficients (a, b) of a*p + b*q <= s_max.
-_C = math.sqrt(2) - 1
-_OCTAGON_HALF = ((_C, 1.0), (1.0, _C), (1.0, -_C), (_C, -1.0))
+# coefficients (a, b) of a*p + b*q <= s_max. Generators cannot absorb P, so the
+# sides facing P < 0 are not needed.
+_OCTAGON_HALF = tuple((a, b) for a, b in ngon_line_equations(8) if a > 0)
 
 
 def _cfg(config: Any, key: str, default: Any) -> Any:

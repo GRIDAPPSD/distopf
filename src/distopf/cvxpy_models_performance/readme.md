@@ -60,7 +60,7 @@ Constraint-name sets and `CvxResult` data frames (`voltages`, `p_flow`, `p_gen`,
 | `q_cap` | capacitors | capacitor port | |
 | `u_cap`, `z_cap` | capacitors (`control_capacitors`) | capacitor port | binary switch, `u * v2` |
 | `p_bat`, `q_bat` | batteries | battery port | |
-| `p_charge`, `p_discharge`, `soc` | batteries | battery device | |
+| `p_charge`, `p_discharge`, `soc` | batteries | battery device | `soc` is a fraction of `energy_capacity` |
 | `v2_reg` | regulators | regulator phase | regulated squared voltage |
 | `u_reg` | regulators (`control_regulators`) | regulator phase, tap | binary tap choice |
 | `p_mpssd`, `q_mpssd` | mpssd | MPSSD port | |

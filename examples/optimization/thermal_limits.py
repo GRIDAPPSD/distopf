@@ -21,7 +21,7 @@ case.bus_data.v_max = 1.08
 case.bat_data = None
 # case.bus_data.v_min = 0
 print(case.branch_data.head())
-results = case.run_opf(objective, control_variable=control_variable, wrapper=wrapper)
+results = case.run_opf(objective, gen_control=control_variable, wrapper=wrapper)
 s_flows = results.p_flows.copy()
 s_flows.a = np.sqrt(results.p_flows.a**2 + results.q_flows.a**2)
 s_flows.b = np.sqrt(results.p_flows.b**2 + results.q_flows.b**2)
@@ -34,7 +34,7 @@ case.branch_data.loc[case.branch_data.tb == 2, ["s_a_max", "s_b_max", "s_c_max"]
     1.205 * 1.0823921
 )
 print(case.branch_data.head())
-results = case.run_opf(objective, control_variable=control_variable, wrapper=wrapper)
+results = case.run_opf(objective, gen_control=control_variable, wrapper=wrapper)
 s_flows = results.p_flows.copy()
 s_flows.a = np.sqrt(results.p_flows.a**2 + results.q_flows.a**2)
 s_flows.b = np.sqrt(results.p_flows.b**2 + results.q_flows.b**2)

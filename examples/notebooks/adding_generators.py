@@ -39,7 +39,7 @@ def _(CASES_DIR, create_case):
     # Load case with existing generators and run OPF with loss minimization
     _case = create_case(CASES_DIR / "csv" / "ieee123_30der")
     _case.modify(v_min=0.95, v_max=1.1)
-    _case.run_opf("loss_min", control_variable="Q")
+    _case.run_opf("loss_min", gen_control="Q")
     _case.plot_network()
     return
 
@@ -71,7 +71,7 @@ def _(CASES_DIR, create_case):
     case.modify(gen_mult=10)
 
     # Run OPF with curtailment minimization (keeps voltages in bounds)
-    result = case.run_opf("curtail_min", control_variable="PQ")
+    result = case.run_opf("curtail_min", gen_control="PQ")
     result.plot_network(show_reactive_power=False)
     return (result,)
 
