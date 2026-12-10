@@ -56,11 +56,11 @@ def _column(df: pd.DataFrame, name: str) -> np.ndarray:
 def _cvr_by_phase(bus: pd.DataFrame, kind: str, bus_level: np.ndarray) -> np.ndarray:
     """(n_bus, 6) CVR factors per load slot (a, b, c, s1, s2, s1s2).
 
-    Every slot starts at the bus-level ``cvr_{kind}``. A ``cvr_{kind}_{phase}`` column
-    (phase in a, b, c, s1, s2) overrides it for that phase where it is not NaN.
+    Every slot starts at the bus-level ``cvr_{kind}``. A ``cvr_{kind}_{slot}`` column
+    (slot in a, b, c, s1, s2, s1s2) overrides it for that slot where it is not NaN.
     """
     out = np.repeat(bus_level[:, None], len(_LOAD_SLOTS), axis=1)
-    for slot, phase in enumerate(_PHASES):
+    for slot, phase in enumerate(_LOAD_SLOTS):
         name = f"cvr_{kind}_{phase}"
         if name in bus.columns:
             override = bus[name].to_numpy(float)

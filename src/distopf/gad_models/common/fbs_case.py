@@ -5,9 +5,11 @@ single-step case without schedules:
 
 * loads: ``p_{ph}``/``q_{ph}`` times the schedule value at ``t`` (the ``<shape>.q``
   column scales Q when it exists). ``status == "fixed"`` and blank shapes are not
-  scaled. Devices are summed per bus-phase into ``pl_*``/``ql_*``. FBS uses the linear
-  CVR model ``p = p0 (1 + cvr/2 (v^2 - 1))``, so the power-weighted CVR of the devices
-  on a bus-phase is exact. It is written to the ``cvr_p_{ph}``/``cvr_q_{ph}`` columns.
+  scaled. Devices are summed per bus-phase into ``pl_*``/``ql_*``. A 240 V load (phases
+  ``s1s2`` with equal halves) goes into the leg-to-leg ``pl_s1s2``/``ql_s1s2`` slot.
+  FBS uses the linear CVR model ``p = p0 (1 + cvr/2 (v^2 - 1))``, so the power-weighted
+  CVR of the devices on a bus-phase (or slot) is exact. It is written to the
+  ``cvr_p_{ph}``/``cvr_q_{ph}`` columns.
 * generators and PV: P and Q follow the shape (Q uses ``<shape>.q`` if it exists, else
   the P multiplier; the PV ``pmpp_limit`` caps P only). Totals are split equally over
   the device phases and summed per bus.
@@ -33,6 +35,7 @@ from distopf.api import Case
 from distopf.gad_models.common.case import GadCase
 
 _PHASES = ("a", "b", "c", "s1", "s2")
+_LOAD_SLOTS = (*_PHASES, "s1s2")  # s1s2: 240 V loads across the secondary legs
 _SWING_TYPES = ("SWING", "SWING_FREE", "IN")
 _PHASE_TOKEN = re.compile(r"s1|s2|[abc]")
 
@@ -152,13 +155,38 @@ def _with_scheduled_swing_voltage(
 # ------------------------------------------------------------------ loads
 
 
+def _is_240v_load(row: Mapping, phases: list[str]) -> bool:
+    """A load across both secondary legs: phases s1s2 with equal halves.
+
+    That is how the GAD converter writes a 240 V load (half of its total on each
+    leg). Unequal halves are 120 V loads on the two legs. The GAD writer uses
+    the same rule (and tolerance) to write one 240 V Load.
+    """
+    return sorted(phases) == ["s1", "s2"] and all(
+        abs(_cell(row, f"{kind}_s1", 0.0) - _cell(row, f"{kind}_s2", 0.0)) < 1e-12
+        for kind in "pq"
+    )
+
+
+def _nominal_load(row: Mapping, phases: list[str], kind: str) -> dict[str, float]:
+    """Unscaled ``kind`` ("p" or "q") power of one load device per FBS load slot.
+
+    A 240 V load goes into the leg-to-leg ``s1s2`` slot (the sum of its halves),
+    which FBS models as one load across the legs; other loads keep their phases.
+    """
+    values = {phase: _cell(row, f"{kind}_{phase}", 0.0) for phase in phases}
+    if _is_240v_load(row, phases):
+        return {"s1s2": values["s1"] + values["s2"]}
+    return values
+
+
 def _with_loads(
     bus_data: pd.DataFrame, gad_case: GadCase, t: int, bus_phases: Mapping[str, str]
 ) -> pd.DataFrame:
-    """Add ``pl_*``, ``ql_*`` and per-phase ``cvr_*`` columns summed over the load devices."""
+    """Add ``pl_*``, ``ql_*`` and per-slot ``cvr_*`` columns summed over the load devices."""
     schedules = gad_case.schedules
-    keys = [(kind, ph) for kind in ("p", "q") for ph in _PHASES]
-    power = {key: {} for key in keys}  # (kind, phase) -> bus -> sum of scaled power
+    keys = [(kind, slot) for kind in ("p", "q") for slot in _LOAD_SLOTS]
+    power = {key: {} for key in keys}  # (kind, slot) -> bus -> sum of scaled power
     cvr_weighted = {key: {} for key in keys}  # same, sum of power * cvr
 
     for row in gad_case.load_data.to_dict("records"):
@@ -170,23 +198,22 @@ def _with_loads(
         for kind in ("p", "q"):
             scale = _multiplier(schedules, t, shape, kind)
             cvr = _cell(row, f"cvr_{kind}", 0.0)
-            for phase in phases:
-                value = _cell(row, f"{kind}_{phase}", 0.0) * scale
-                power[kind, phase][bus] = power[kind, phase].get(bus, 0.0) + value
-                cvr_weighted[kind, phase][bus] = (
-                    cvr_weighted[kind, phase].get(bus, 0.0) + value * cvr
+            for slot, nominal in _nominal_load(row, phases, kind).items():
+                value = nominal * scale
+                power[kind, slot][bus] = power[kind, slot].get(bus, 0.0) + value
+                cvr_weighted[kind, slot][bus] = (
+                    cvr_weighted[kind, slot].get(bus, 0.0) + value * cvr
                 )
 
     names = bus_data["name"].astype(str)
     for kind, load_prefix in (("p", "pl"), ("q", "ql")):
-        for phase in _PHASES:
-            total = names.map(power[kind, phase]).fillna(0.0)
-            weighted = names.map(cvr_weighted[kind, phase]).fillna(0.0)
-            bus_data[f"{load_prefix}_{phase}"] = total
-            bus_data[f"cvr_{kind}_{phase}"] = np.where(
+        for slot in _LOAD_SLOTS:
+            total = names.map(power[kind, slot]).fillna(0.0)
+            weighted = names.map(cvr_weighted[kind, slot]).fillna(0.0)
+            bus_data[f"{load_prefix}_{slot}"] = total
+            bus_data[f"cvr_{kind}_{slot}"] = np.where(
                 total != 0, weighted / total.where(total != 0, 1.0), 0.0
             )
-        bus_data[f"{load_prefix}_s1s2"] = 0.0
         bus_data[f"cvr_{kind}"] = 0.0
     return bus_data
 

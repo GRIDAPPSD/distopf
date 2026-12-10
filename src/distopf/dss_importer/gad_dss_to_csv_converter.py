@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
@@ -33,6 +34,8 @@ _PRIMARY_NODE_PHASE = {1: "a", 2: "b", 3: "c"}
 _SECONDARY_NODE_LEG = {1: "s1", 2: "s2"}
 # Load shape property read by the device extractors (OpenDSS yearly/daily/duty).
 _SHAPES = {"yearly", "daily", "duty"}
+# OpenDSS control classes the converter drops with a warning (decision N3).
+_UNCONVERTED_CONTROLLERS = {"invcontrol", "storagecontroller"}
 
 # (suffix, row, col) of the upper-triangular impedance entries that are exported.
 _ABC_Z = (
@@ -196,6 +199,7 @@ class GadDSSToCSVConverter:
             self._convert_delta_to_wye()
         if open_lines:
             open_dss_lines(self.dss, open_lines)
+        self._warn_unconverted_controllers()  # once per converter, not per update()
         self._refresh()
         require_radial(self.branch_data)
 
@@ -246,6 +250,24 @@ class GadDSSToCSVConverter:
         )
         self.v_solved = self.get_v_solved()
         self.s_solved = self.get_apparent_power_flows()
+
+    def _warn_unconverted_controllers(self) -> None:
+        """One warning listing the InvControl and StorageController elements.
+
+        They are not converted: the OPF decides the inverter and storage
+        setpoints, so their control curves and targets are dropped.
+        """
+        controllers = [
+            name.lower()
+            for name in self.dss.Circuit.AllElementNames()
+            if name.split(".")[0].lower() in _UNCONVERTED_CONTROLLERS
+        ]
+        if controllers:
+            warnings.warn(
+                f"{controllers}: InvControl and StorageController elements are not "
+                "converted; the OPF decides the inverter and storage setpoints.",
+                stacklevel=3,
+            )
 
     # ------------------------------------------------------------------
     # Small helpers

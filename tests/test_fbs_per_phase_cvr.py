@@ -94,6 +94,24 @@ def test_secondary_phases_use_per_phase_columns():
     )
 
 
+def test_240v_slot_uses_its_own_column():
+    """``cvr_p_s1s2`` overrides the bus-level CVR of the 240 V (``pl_s1s2``) load."""
+
+    def solve(**columns):
+        case = opf.create_case(opf.CASES_DIR / "csv" / "minimal_triplex")
+        case.bus_data[["pl_s1", "pl_s2", "ql_s1", "ql_s2"]] = 0.0  # only the 240 V load
+        for name, value in columns.items():
+            case.bus_data[name] = value
+        return fbs_solve(case).voltages.set_index("id")[["s1", "s2"]]
+
+    bus_level = solve(cvr_p=2.0)
+    own_column = solve(cvr_p=0.0, cvr_p_s1s2=2.0)
+    assert (solve(cvr_p=0.0) - bus_level).abs().max().max() > 1e-6
+    assert np.allclose(
+        own_column.to_numpy(), bus_level.to_numpy(), atol=1e-12, equal_nan=True
+    )
+
+
 def test_solve_converges_with_per_phase_columns():
     case = _ieee13_with_cvr(0.0, 0.0)
     _add_per_phase(case, PHASES, "p", 1.0)
