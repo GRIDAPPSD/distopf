@@ -1634,9 +1634,13 @@ class DSSToCSVConverter:
             "ratio_max",
             "num_taps",
         ]
+        # Not dss.utils.regcontrols_to_dataframe(): utils always reads the global
+        # OpenDSS instance, not this converter's private one.
         reg_names: list[str] = []
-        if len(self.dss.RegControls.AllNames()) != 0:
-            reg_names = self.dss.utils.regcontrols_to_dataframe().Transformer.to_list()
+        flag = self.dss.RegControls.First()
+        while flag:
+            reg_names.append(self.dss.RegControls.Transformer().lower())
+            flag = self.dss.RegControls.Next()
 
         rows = []
         flag = self.dss.Transformers.First()

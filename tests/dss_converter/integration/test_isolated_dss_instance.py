@@ -13,7 +13,8 @@ from distopf.dss_importer.gad_dss_to_csv_converter import GadDSSToCSVConverter
 from distopf.gad_models.common.case import GadCase
 
 DSS_DIR = Path(__file__).parent.parent.parent.parent / "src" / "distopf" / "cases" / "dss"
-DSS_FILE = DSS_DIR / "3Bus" / "3Bus.dss"
+# Has regulators, capacitors and loads, so every table is exercised.
+DSS_FILE = DSS_DIR / "ieee13_dss" / "IEEE13Nodeckt.dss"
 
 OTHER_CIRCUIT = [
     "Clear",
