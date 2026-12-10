@@ -66,18 +66,18 @@ def to_power_flow_result(
         parts = [
             split_over_phases(frame, getattr(model, f"{prefix}_phases_by_device"))
             for prefix in ("gen", "pv")
-            if (frame := getattr(raw, f"{kind}_{prefix}", None)) is not None
+            if (frame := device_frame(raw, f"{kind}_{prefix}")) is not None
         ]
         return sum_per_bus(pd.concat(parts, ignore_index=True)) if parts else None
 
     def battery(variable: str) -> Optional[pd.DataFrame]:
-        frame = getattr(raw, variable, None)
+        frame = device_frame(raw, variable)
         if frame is None:
             return None
         return sum_per_bus(split_over_phases(frame, model.bat_phases_by_device))
 
     def summed(variable: str) -> Optional[pd.DataFrame]:
-        frame = getattr(raw, variable, None)
+        frame = device_frame(raw, variable)
         return None if frame is None else sum_per_bus(frame)
 
     return PowerFlowResult(
@@ -115,6 +115,12 @@ def to_power_flow_result(
         case=case,
         log=getattr(raw, "log", ""),
     )
+
+
+def device_frame(raw: Any, variable: str) -> Optional[pd.DataFrame]:
+    """The result frame of a device variable, or None if the model has no such device."""
+    frame = getattr(raw, variable, None)
+    return None if frame is None or frame.empty else frame
 
 
 def _phase_columns(frame: pd.DataFrame) -> list[str]:
@@ -164,7 +170,7 @@ def weighted_mean_per_bus(frame: pd.DataFrame, weights: pd.DataFrame) -> pd.Data
 
 def capacitor_states(raw: Any, variable: str) -> Optional[pd.DataFrame]:
     """``u_cap`` or ``z_cap`` per bus-phase, weighted by each phase's rating q / n."""
-    frame = getattr(raw, variable, None)
+    frame = device_frame(raw, variable)
     if frame is None:
         return None
     model = raw.model
@@ -182,7 +188,7 @@ def capacitor_states(raw: Any, variable: str) -> Optional[pd.DataFrame]:
 
 def state_of_charge(raw: Any) -> Optional[pd.DataFrame]:
     """Bus SOC, weighted by energy capacity so that SOC times capacity adds up."""
-    frame = getattr(raw, "soc", None)
+    frame = device_frame(raw, "soc")
     if frame is None:
         return None
     capacity = {
