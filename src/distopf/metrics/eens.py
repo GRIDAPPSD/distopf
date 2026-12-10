@@ -322,6 +322,120 @@ def _expected_min(survival: Callable[[float], float], tau_h: float) -> float:
     return float(((values[1:] + values[:-1]) / 2 * np.diff(grid)).sum())
 
 
+def switching_hours(config: EENSConfig) -> float:
+    """E[min(D, tau_s)]: expected hours a non-faulted zone is dark while the
+    system is isolated and reconfigured (D is the repair time)."""
+    return _expected_min(config.survival, config.switching_time_h)
+
+
+def ens_loss_matrices(
+    zones: ZoneGraph,
+    load: np.ndarray,
+    generation: np.ndarray,
+    storage: ZoneStorage,
+    stored_energy: np.ndarray,
+    delta_t: float,
+    config: EENSConfig,
+    step: int,
+) -> dict[str, pd.DataFrame]:
+    """Energy not served (p.u.*h) at one step, by fault zone and by loss zone.
+
+    Arrays are as in eens_series. Returns three square frames named outage,
+    switching and island. Entry [k, j] is the energy lost at the customers of
+    zone j when zone k faults:
+
+    * outage: only [k, k], the faulted zone's own load weighted by the chance
+      the repair is still going;
+    * switching: every other zone's load for the expected switching time;
+    * island: the unserved load of islands cut off from the source. An island
+      pools its storage, so its shortfall at each substep is shared among its
+      zones in proportion to their load.
+    """
+    zone_ids = zones.zones
+    n_zones = len(zone_ids)
+    column = {zone: i for i, zone in enumerate(zone_ids)}
+    d, tau_s = config.substep_h, config.switching_time_h
+    midpoints = (np.arange(int(round(config.horizon_h / d))) + 0.5) * d
+    weight_fault = np.array([config.survival(h) for h in midpoints])
+    weight_island = np.array([config.survival(tau_s + h) for h in midpoints])
+    switch_hours = switching_hours(config)
+    usable_range = storage.e_max - storage.e_min
+
+    load_fault = _lookahead(load, step, delta_t, midpoints, config.cyclic)
+    load_island = _lookahead(load, step, delta_t, tau_s + midpoints, config.cyclic)
+    gen_island = _lookahead(generation, step, delta_t, tau_s + midpoints, config.cyclic)
+    usable = np.maximum(stored_energy[step] - storage.e_min, 0.0)
+
+    outage = np.zeros((n_zones, n_zones))
+    switching = np.zeros((n_zones, n_zones))
+    island_loss = np.zeros((n_zones, n_zones))
+    for i, faulted in enumerate(zone_ids):
+        _, islands = zones.split(faulted)
+        outage[i, i] = float((load_fault[:, i] * weight_fault).sum() * d)
+        switching[i] = switch_hours * load[step]
+        switching[i, i] = 0.0
+        for island in islands:
+            cols = [column[z] for z in island]
+            weight = usable_range[cols] if usable_range[cols].sum() > 0 else None
+            island_load = load_island[:, cols]
+            unserved = island_unserved(
+                island_load.sum(axis=1),
+                gen_island[:, cols].sum(axis=1),
+                usable_energy=float(usable[cols].sum()),
+                usable_capacity=float(usable_range[cols].sum()),
+                p_max=float(storage.p_max[cols].sum()),
+                eta_charge=float(np.average(storage.eta_charge[cols], weights=weight)),
+                eta_discharge=float(
+                    np.average(storage.eta_discharge[cols], weights=weight)
+                ),
+                substep_h=d,
+                island_model=config.island_model,
+            )
+            # Share of the island's load in each zone, per substep (0 if no load).
+            island_total = island_load.sum(axis=1, keepdims=True)
+            share = np.divide(
+                island_load,
+                island_total,
+                out=np.zeros_like(island_load),
+                where=island_total > 0,
+            )
+            island_loss[i, cols] += (
+                share * (unserved * weight_island * d)[:, None]
+            ).sum(axis=0)
+    return {
+        name: pd.DataFrame(matrix, index=zone_ids, columns=zone_ids)
+        for name, matrix in (
+            ("outage", outage),
+            ("switching", switching),
+            ("island", island_loss),
+        )
+    }
+
+
+def ens_by_zone(
+    zones: ZoneGraph,
+    load: np.ndarray,
+    generation: np.ndarray,
+    storage: ZoneStorage,
+    stored_energy: np.ndarray,
+    delta_t: float,
+    config: EENSConfig,
+    step: int,
+) -> pd.DataFrame:
+    """Energy not served (p.u.*h) at one step for a fault in each zone.
+
+    Returns one row per fault zone (index = zone id) with the outage,
+    switching and island terms of ENS_k (the row sums of ens_loss_matrices)
+    and their sum, ens.
+    """
+    matrices = ens_loss_matrices(
+        zones, load, generation, storage, stored_energy, delta_t, config, step
+    )
+    frame = pd.DataFrame({name: m.sum(axis=1) for name, m in matrices.items()})
+    frame["ens"] = frame.sum(axis=1)
+    return frame
+
+
 def eens_series(
     zones: ZoneGraph,
     load: np.ndarray,
@@ -339,7 +453,12 @@ def eens_series(
     stored_energy is the battery energy (p.u.*h) at the start of each step.
 
     Returns one row per step (index = step position) with conditional,
-    step_risk, annualized and the ENS for each fault zone (ens_fault_zone_<k>).
+    step_risk, annualized and, per zone <k>:
+
+    * ens_fault_zone_<k>: ENS if zone k faults (energy lost anywhere);
+    * ens_at_zone_<k>: expected energy lost at zone k's customers in this step,
+      over all possible fault zones; these sum to step_risk;
+    * load_energy_zone_<k>: zone k's load energy in this step (p.u.*h).
     """
     zone_ids = zones.zones
     shape = (load.shape[0], len(zone_ids))
@@ -355,51 +474,18 @@ def eens_series(
     if rates.sum() <= 0:
         raise ValueError("total fault rate is zero; check fault_rate and line lengths")
     column = {zone: i for i, zone in enumerate(zone_ids)}
-    splits = {zone: zones.split(zone) for zone in zone_ids}
-
-    d, tau_s = config.substep_h, config.switching_time_h
-    midpoints = (np.arange(int(round(config.horizon_h / d))) + 0.5) * d
-    weight_fault = np.array([config.survival(h) for h in midpoints])
-    weight_island = np.array([config.survival(tau_s + h) for h in midpoints])
-    switch_hours = _expected_min(config.survival, tau_s)
     step_probability = 1 - np.exp(-rates * delta_t / HOURS_PER_YEAR)
 
     steps = range(shape[0]) if steps is None else steps
-    usable_range = storage.e_max - storage.e_min
     rows = []
     for step in steps:
-        load_fault = _lookahead(load, step, delta_t, midpoints, config.cyclic)
-        load_island = _lookahead(load, step, delta_t, tau_s + midpoints, config.cyclic)
-        gen_island = _lookahead(
-            generation, step, delta_t, tau_s + midpoints, config.cyclic
+        loss = sum(
+            ens_loss_matrices(
+                zones, load, generation, storage, stored_energy, delta_t, config, step
+            ).values()
         )
-        usable = np.maximum(stored_energy[step] - storage.e_min, 0.0)
-
-        ens = np.zeros(len(zone_ids))
-        for i, faulted in enumerate(zone_ids):
-            _, islands = splits[faulted]
-            total = float((load_fault[:, i] * weight_fault).sum() * d)
-            total += switch_hours * float(load[step].sum() - load[step, i])
-            for island in islands:
-                cols = [column[z] for z in island]
-                weight = usable_range[cols] if usable_range[cols].sum() > 0 else None
-                unserved = island_unserved(
-                    load_island[:, cols].sum(axis=1),
-                    gen_island[:, cols].sum(axis=1),
-                    usable_energy=float(usable[cols].sum()),
-                    usable_capacity=float(usable_range[cols].sum()),
-                    p_max=float(storage.p_max[cols].sum()),
-                    eta_charge=float(
-                        np.average(storage.eta_charge[cols], weights=weight)
-                    ),
-                    eta_discharge=float(
-                        np.average(storage.eta_discharge[cols], weights=weight)
-                    ),
-                    substep_h=d,
-                    island_model=config.island_model,
-                )
-                total += float((unserved * weight_island).sum() * d)
-            ens[i] = total
+        ens = loss.sum(axis=1).to_numpy()
+        at_zone = step_probability @ loss.to_numpy()
 
         row = {
             "conditional": float(rates @ ens / rates.sum()),
@@ -407,6 +493,10 @@ def eens_series(
             "annualized": float(rates @ ens),
         }
         row.update({f"ens_fault_zone_{z}": ens[column[z]] for z in zone_ids})
+        row.update({f"ens_at_zone_{z}": at_zone[column[z]] for z in zone_ids})
+        row.update(
+            {f"load_energy_zone_{z}": load[step, column[z]] * delta_t for z in zone_ids}
+        )
         rows.append(row)
     return pd.DataFrame(rows, index=list(steps))
 
@@ -532,6 +622,22 @@ class EENSInputs:
         )
         frame.index = pd.Index([self.times[i] for i in frame.index], name="t")
         return frame
+
+    def loss_matrices(
+        self, energy: pd.DataFrame, config: EENSConfig, step: int
+    ) -> dict[str, pd.DataFrame]:
+        """Outage, switching and island loss matrices at one step position
+        (see ens_loss_matrices)."""
+        return ens_loss_matrices(
+            self.zones,
+            self.load,
+            self.generation,
+            zone_storage(self.batteries, self.zones),
+            zone_energy(energy, self.batteries, self.zones),
+            self.delta_t,
+            config,
+            step,
+        )
 
     def constant_energy(self, energy_by_device: dict[Any, float]) -> pd.DataFrame:
         """Energy frame with the same stored energy at every step."""

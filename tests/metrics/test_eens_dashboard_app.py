@@ -60,6 +60,7 @@ def default_inputs(case_view):
         switching_time_h=0.5,
         island_model="shed",
         color_by="ens_if_faulted",
+        timeseries_metric="step_risk",
     )
 
 
@@ -81,8 +82,14 @@ def test_create_app_layout_has_key_components():
         "kpi-conditional",
         "kpi-annualized",
         "kpi-step-risk",
+        "kpi-day-risk",
+        "kpi-feeder-km",
+        "kpi-faults-per-year",
+        "tabs",
+        "math",
         "color-by",
         "network",
+        "timeseries-metric",
         "timeseries",
         "status",
     }
@@ -95,9 +102,11 @@ def test_create_app_rejects_unknown_case():
 
 
 def test_case_change_fills_tables_and_time_steps(case_view):
-    battery_data, zone_data, note, step_max, marks, step = case_view
+    battery_data, zone_data, note, step_max, marks, step, feeder_km = case_view
     assert [row["device"] for row in battery_data] == [f"bat_{i}" for i in range(5)]
     assert len(zone_data) == 7
+    zone_km = sum(row["length_km"] for row in zone_data)
+    assert float(feeder_km.replace(",", "")) == pytest.approx(zone_km, abs=0.1)
     assert note == ""
     assert step_max == 23 and step == 0
     assert 0 in marks
@@ -134,13 +143,20 @@ def test_update_view_kpis_match_evaluate(case_view, blank_figures):
     inputs = default_inputs(case_view) | {"step": 5}
     kpis = app_module.update_view(**inputs)
     data = load_case_data(CASE)
-    row = evaluate(data, default_scenario(data)).iloc[5]
-    assert kpis[:3] == tuple(
-        app_module.format_kwh(row[column])
-        for column in ("conditional", "annualized", "step_risk")
+    frame = evaluate(data, default_scenario(data))
+    row = frame.iloc[5]
+    assert kpis[:4] == (
+        app_module.format_kwh(row["step_risk"]),
+        app_module.format_kwh(frame["step_risk"].sum()),
+        app_module.format_kwh(row["annualized"]),
+        app_module.format_kwh(row["conditional"]),
     )
-    assert isinstance(kpis[3], go.Figure) and isinstance(kpis[4], go.Figure)
-    assert kpis[6] == "status"
+    # Default scenario: 0.1 faults/km/yr in every zone.
+    total_km = sum(data.inputs.zones.length.values())
+    assert float(kpis[4].replace(",", "")) == pytest.approx(0.1 * total_km, abs=0.01)
+    assert isinstance(kpis[5], go.Figure) and isinstance(kpis[6], go.Figure)
+    assert kpis[7].className == "math-panel"
+    assert kpis[9] == "status"
 
 
 @pytest.mark.parametrize(
@@ -153,9 +169,9 @@ def test_update_view_kpis_match_evaluate(case_view, blank_figures):
 )
 def test_invalid_input_shows_message(case_view, blank_figures, change, message):
     outputs = app_module.update_view(**(default_inputs(case_view) | change))
-    assert outputs[:5] == (no_update,) * 5
-    assert message in outputs[5]
-    assert outputs[6] == "status error"
+    assert outputs[:8] == (no_update,) * 8
+    assert message in outputs[8]
+    assert outputs[9] == "status error"
 
 
 def test_invalid_table_cell_shows_message(case_view, blank_figures):
@@ -165,11 +181,11 @@ def test_invalid_table_cell_shows_message(case_view, blank_figures):
     outputs = app_module.update_view(
         **(default_inputs(case_view) | {"zone_data": zone_data})
     )
-    assert "Fault rate of zone" in outputs[5]
+    assert "Fault rate of zone" in outputs[8]
     outputs = app_module.update_view(
         **(default_inputs(case_view) | {"battery_data": battery_data})
     )
-    assert "between 0 and 100" in outputs[5]
+    assert "between 0 and 100" in outputs[8]
 
 
 def test_sigma_only_shown_for_lognormal():

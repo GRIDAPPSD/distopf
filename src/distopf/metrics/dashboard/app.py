@@ -4,7 +4,8 @@ Data flow (no callback loops):
 
     case-select          -> tables, battery note, time-step slider
     soc-all, fault-rate-all -> fill one column of their table
-    tables + repair inputs + time step + color-by -> KPIs, figures, status
+    tables + repair inputs + time step + color-by + time-series metric
+                         -> KPIs, figures, status
 
 The callback bodies are plain module functions so tests can call them
 without a browser.
@@ -18,15 +19,23 @@ from typing import Any
 
 from dash import Dash, Input, Output, State, no_update
 
-from distopf.metrics.dashboard.figures import network_figure, timeseries_figure
+from distopf.metrics.dashboard.figures import (
+    color_range,
+    format_kwh,
+    network_figure,
+    timeseries_figure,
+)
 from distopf.metrics.dashboard.layout import build_layout, repair_time_label
+from distopf.metrics.dashboard.math_panel import math_panel
 from distopf.metrics.dashboard.state import (
     CaseData,
     Scenario,
     default_scenario,
     eens_case_names,
+    empty_batteries,
     evaluate,
     load_case_data,
+    math_detail,
 )
 
 MAX_STEP_MARKS = 8
@@ -82,7 +91,8 @@ def fill_column(rows: list[dict], column: str, value: float | None):
 def load_case_view(case_name: str) -> tuple:
     """Controls for a newly selected case, reset to its default scenario.
 
-    Returns (battery rows, zone rows, battery note, step max, step marks, step).
+    Returns (battery rows, zone rows, battery note, step max, step marks, step,
+    total feeder length text).
     """
     data = load_case_data(case_name)
     scenario = default_scenario(data)
@@ -90,6 +100,7 @@ def load_case_view(case_name: str) -> tuple:
     every = max(1, len(times) // MAX_STEP_MARKS)
     marks = {i: str(t) for i, t in enumerate(times) if i % every == 0}
     note = "" if len(data.inputs.batteries) else "This case has no batteries."
+    feeder_km = sum(data.inputs.zones.length.values())
     return (
         battery_rows(data, scenario),
         zone_rows(data, scenario),
@@ -97,6 +108,7 @@ def load_case_view(case_name: str) -> tuple:
         len(times) - 1,
         marks,
         0,
+        f"{feeder_km:,.1f}",
     )
 
 
@@ -149,13 +161,6 @@ def scenario_from_inputs(
     )
 
 
-def format_kwh(value: float) -> str:
-    """Whole numbers with separators for large values, 3 significant digits else."""
-    if abs(value) >= 100:
-        return f"{value:,.0f}"
-    return f"{value:.3g}"
-
-
 def update_view(
     case_name: str,
     step: int,
@@ -167,12 +172,14 @@ def update_view(
     switching_time_h: Any,
     island_model: str,
     color_by: str,
+    timeseries_metric: str,
 ) -> tuple:
     """Evaluate the scenario and redraw.
 
-    Returns (EENS per fault, annualized, step risk, network figure,
-    time-series figure, status text, status class). On invalid input only the
-    status changes and the last figures stay.
+    Returns (step risk, total day risk, annualized, EENS per fault, faults per
+    year, network figure, time-series figure, math tab content, status text,
+    status class). The day risk is the sum of the step risks over all time
+    steps. On invalid input only the status changes and the last values stay.
     """
     try:
         scenario = scenario_from_inputs(
@@ -185,16 +192,25 @@ def update_view(
             island_model,
         )
     except ValueError as exc:
-        return (*[no_update] * 5, str(exc), "status error")
+        return (*[no_update] * 8, str(exc), "status error")
     data = load_case_data(case_name)
     frame = evaluate(data, scenario)
     row = frame.iloc[step]
+    detail = math_detail(data, scenario, step)
+    day_risk = frame["step_risk"].sum()
+    # The color scale does not move with the battery SOC: it ends at the value
+    # the same scenario gives with empty batteries.
+    worst_row = evaluate(data, empty_batteries(scenario), steps=[step]).iloc[0]
+    scale = color_range(data, worst_row, scenario, color_by)
     return (
-        format_kwh(row["conditional"]),
-        format_kwh(row["annualized"]),
         format_kwh(row["step_risk"]),
-        network_figure(data, row, scenario, color_by),
-        timeseries_figure(frame, step),
+        format_kwh(day_risk),
+        format_kwh(row["annualized"]),
+        format_kwh(row["conditional"]),
+        f"{detail.total_faults_per_year:,.2f}",
+        network_figure(data, row, scenario, color_by, scale),
+        timeseries_figure(frame, step, timeseries_metric),
+        math_panel(detail, scenario, day_risk),
         f"{data.name}, time step {frame.index[step]}",
         "status",
     )
@@ -225,6 +241,7 @@ def create_app(case: str | None = None) -> Dash:
         Output("time-step", "max"),
         Output("time-step", "marks"),
         Output("time-step", "value"),
+        Output("kpi-feeder-km", "children"),
         Input("case-select", "value"),
     )(load_case_view)
 
@@ -253,11 +270,14 @@ def create_app(case: str | None = None) -> Dash:
     )(repair_fields)
 
     app.callback(
-        Output("kpi-conditional", "children"),
-        Output("kpi-annualized", "children"),
         Output("kpi-step-risk", "children"),
+        Output("kpi-day-risk", "children"),
+        Output("kpi-annualized", "children"),
+        Output("kpi-conditional", "children"),
+        Output("kpi-faults-per-year", "children"),
         Output("network", "figure"),
         Output("timeseries", "figure"),
+        Output("math", "children"),
         Output("status", "children"),
         Output("status", "className"),
         # The case is State: a case change refreshes the tables, and that
@@ -272,6 +292,7 @@ def create_app(case: str | None = None) -> Dash:
         Input("switching-time", "value"),
         Input("island-model", "value"),
         Input("color-by", "value"),
+        Input("timeseries-metric", "value"),
     )(update_view)
 
     return app

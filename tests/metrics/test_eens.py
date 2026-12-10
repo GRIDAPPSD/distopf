@@ -17,6 +17,7 @@ from distopf.metrics import (
     exponential_survival,
     stored_energy_by_step,
 )
+from distopf.metrics.eens import ens_loss_matrices
 
 
 def chain_zones(n_zones: int) -> ZoneGraph:
@@ -199,3 +200,71 @@ def test_per_zone_fault_rates():
     assert only_leaf.loc[0, "conditional"] == pytest.approx(
         only_leaf.loc[0, "ens_fault_zone_3"]
     )
+
+
+# --------------------------------------------------------------------------- #
+# EENS by loss zone (where the energy is lost, not where the fault is)
+# --------------------------------------------------------------------------- #
+def loss_case(island_model: str):
+    """Chain of 3 zones, a battery in zone 3, zone loads 0.1, 0.2, 0.4."""
+    zones = chain_zones(3)
+    steps = 3
+    load = np.tile([0.1, 0.2, 0.4], (steps, 1))
+    generation = np.tile([0.0, 0.0, 0.1], (steps, 1))
+    stored = np.zeros((steps, 3))
+    stored[:, 2] = 0.3
+    storage = battery_in_zone(3, 3, capacity=1.0, p_max=0.5)
+    config = EENSConfig(
+        fault_rate={1: 0.1, 2: 0.2, 3: 0.3},
+        survival=exponential_survival(3.0),
+        switching_time_h=0.5,
+        island_model=island_model,
+    )
+    return zones, load, generation, storage, stored, config
+
+
+@pytest.mark.parametrize("island_model", ["shed", "collapse"])
+def test_zone_eens_sums_to_step_risk(island_model):
+    zones, load, generation, storage, stored, config = loss_case(island_model)
+    frame = eens_series(zones, load, generation, storage, stored, 1.0, config)
+    at_zone = frame[[f"ens_at_zone_{z}" for z in zones.zones]]
+    assert at_zone.sum(axis=1).to_numpy() == pytest.approx(frame["step_risk"])
+
+
+@pytest.mark.parametrize("island_model", ["shed", "collapse"])
+def test_loss_matrix_rows_are_the_ens_of_each_fault(island_model):
+    zones, load, generation, storage, stored, config = loss_case(island_model)
+    frame = eens_series(zones, load, generation, storage, stored, 1.0, config)
+    matrices = ens_loss_matrices(
+        zones, load, generation, storage, stored, 1.0, config, 0
+    )
+    total = sum(matrices.values())
+    expected = [frame.loc[0, f"ens_fault_zone_{z}"] for z in zones.zones]
+    assert total.sum(axis=1).to_numpy() == pytest.approx(expected)
+    # Outage lands only on the faulted zone; switching only on the other zones.
+    assert (
+        np.count_nonzero(
+            matrices["outage"].to_numpy() - np.diag(np.diag(matrices["outage"]))
+        )
+        == 0
+    )
+    assert np.diag(matrices["switching"]).tolist() == [0.0, 0.0, 0.0]
+
+
+def test_island_shortfall_is_shared_by_load():
+    # Fault in zone 1 islands zones 2 and 3. Without storage the island is
+    # dark, so each zone loses its own load: loss[1, 2] / loss[1, 3] = 0.2 / 0.4.
+    zones, load, generation, _, stored, config = loss_case("shed")
+    matrices = ens_loss_matrices(
+        zones,
+        load,
+        generation,
+        ZoneStorage.empty(3),
+        np.zeros_like(stored),
+        1.0,
+        config,
+        0,
+    )
+    island = matrices["island"]
+    assert island.loc[1, 1] == 0.0
+    assert island.loc[1, 2] / island.loc[1, 3] == pytest.approx(0.2 / 0.4)

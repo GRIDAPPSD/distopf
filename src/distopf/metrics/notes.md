@@ -1,0 +1,2 @@
+- model more protection devices. Currently only assuming one protection device per system.
+- currently the analysis is focused more on the conditional probability of eens given that a fault does occur. We are more interested in the general eens, which considers the random probability of faults occurring in the system.

@@ -7,7 +7,8 @@ Structure::
 
     header    title + one-line explanation of EENS
     sidebar   Case, Batteries, Failure rates, Repair cards + status line
-    main      KPI tiles, network card (color-by + graph), time-series card
+    main      KPI tiles, then tabs: Dashboard (network card with color-by +
+              graph, time-series card) and Math (the calculation step by step)
 """
 
 from __future__ import annotations
@@ -15,19 +16,70 @@ from __future__ import annotations
 from dash import dcc, html
 from dash.dash_table.DataTable import DataTable
 
-from distopf.metrics.dashboard.figures import COLOR_BY_OPTIONS
+from distopf.metrics.dashboard.figures import COLOR_BY_OPTIONS, TIMESERIES_OPTIONS
 from distopf.metrics.dashboard.state import REPAIR_DISTRIBUTIONS, Scenario
 
 ISLAND_MODEL_OPTIONS = [
     {"label": "Shed", "value": "shed"},
     {"label": "Collapse", "value": "collapse"},
 ]
-# (component id, tile label) for the KPI tiles above the network.
+# (component id, label, explanation, equation, highlighted) for the KPI tiles
+# above the network. Highlighted tiles are the headline numbers and are drawn
+# larger. Symbols in the equations are defined by KPI_SYMBOLS.
 KPI_TILES = [
-    ("kpi-conditional", "EENS per fault (kWh)"),
-    ("kpi-annualized", "Annualized EENS (kWh/yr)"),
-    ("kpi-step-risk", "Step risk (kWh)"),
+    (
+        "kpi-step-risk",
+        "Step risk (kWh)",
+        "Expected energy lost to faults that start during the selected time "
+        "step. About annualized EENS x Δt / 8760.",
+        "Σₖ (1 − e^(−λₖ·Δt/8760)) · ENSₖ",
+        True,
+    ),
+    (
+        "kpi-day-risk",
+        "Total day risk (kWh)",
+        "Sum of the step risks over all time steps: the expected energy lost "
+        "to faults over the whole profile.",
+        "Σₜ step risk(t)",
+        True,
+    ),
+    (
+        "kpi-annualized",
+        "Annualized EENS (kWh/yr)",
+        "Yearly EENS if the system stayed in the selected step's operating "
+        "state all year.",
+        "Σₖ λₖ · ENSₖ  =  Λ · (EENS per fault)",
+        False,
+    ),
+    (
+        "kpi-conditional",
+        "EENS per fault (kWh)",
+        "Expected energy lost if one fault happens at the selected step, "
+        "averaged over where it lands. Ignores how often faults happen.",
+        "Σₖ (λₖ / Λ) · ENSₖ",
+        False,
+    ),
+    (
+        "kpi-feeder-km",
+        "Feeder length (km)",
+        "Total line length of all zones; sets how many faults to expect.",
+        "λₖ = (faults/km/yr)ₖ · lengthₖ",
+        False,
+    ),
+    (
+        "kpi-faults-per-year",
+        "Faults per year",
+        "Expected number of faults per year on the whole feeder, from the "
+        "fault rates and zone lengths.",
+        "Λ = Σₖ λₖ",
+        False,
+    ),
 ]
+KPI_SYMBOLS = (
+    "k = protection zone. λₖ = faults per year in zone k (its faults/km/yr "
+    "times its km). Λ = Σₖ λₖ. ENSₖ = kWh not served if zone k faults. "
+    "Δt = time step length (h). t = time step."
+)
 BATTERY_COLUMNS = [
     {"id": "device", "name": "Device", "editable": False},
     {"id": "bus", "name": "Bus", "editable": False},
@@ -248,17 +300,36 @@ def _sidebar(case_names: list[str], initial_case: str | None) -> html.Aside:
 # ---------------------------------------------------------------------------
 
 
+def _kpi_tip(explanation: str, equation: str) -> html.Span:
+    """The ⓘ icon of a KPI tile; hovering or focusing it shows the tooltip."""
+    tip = html.Span(
+        [
+            explanation,
+            html.Code(equation, className="kpi-equation"),
+            html.Span(KPI_SYMBOLS, className="kpi-symbols"),
+        ],
+        className="kpi-tip",
+    )
+    return html.Span(["ⓘ", tip], className="kpi-info", tabIndex=0)
+
+
 def _kpi_tiles() -> html.Div:
     return html.Div(
         [
             html.Div(
                 [
-                    html.Span(label, className="kpi-label"),
+                    html.Div(
+                        [
+                            html.Span(label, className="kpi-label"),
+                            _kpi_tip(explanation, equation),
+                        ],
+                        className="kpi-head",
+                    ),
                     html.Span("-", id=component_id, className="kpi-value"),
                 ],
-                className="card kpi",
+                className="card kpi kpi-primary" if highlighted else "card kpi",
             )
-            for component_id, label in KPI_TILES
+            for component_id, label, explanation, equation, highlighted in KPI_TILES
         ],
         className="kpis",
     )
@@ -293,12 +364,51 @@ def _network_card() -> html.Section:
 def _timeseries_card() -> html.Section:
     return _card(
         "EENS over the day",
+        dcc.RadioItems(
+            id="timeseries-metric",
+            options=[
+                {"label": label, "value": value}
+                for value, label in TIMESERIES_OPTIONS.items()
+            ],
+            value=next(iter(TIMESERIES_OPTIONS)),
+            inline=True,
+            className="segmented",
+        ),
         dcc.Graph(
             id="timeseries",
             className="timeseries",
             responsive=True,
             config={"displaylogo": False},
         ),
+    )
+
+
+def _tabs() -> dcc.Tabs:
+    """Plots and the step-by-step math, both driven by the same sidebar."""
+    return dcc.Tabs(
+        id="tabs",
+        value="plots",
+        parent_className="tabs",
+        className="tab-bar",
+        content_className="tab-content",
+        children=[
+            dcc.Tab(
+                label="Dashboard",
+                value="plots",
+                className="tab",
+                selected_className="tab tab-selected",
+                children=html.Div(
+                    [_network_card(), _timeseries_card()], className="plots"
+                ),
+            ),
+            dcc.Tab(
+                label="Math",
+                value="math",
+                className="tab",
+                selected_className="tab tab-selected",
+                children=html.Div(id="math", className="math"),
+            ),
+        ],
     )
 
 
@@ -320,10 +430,7 @@ def build_layout(case_names: list[str], initial_case: str | None) -> html.Div:
             html.Div(
                 [
                     _sidebar(case_names, initial_case),
-                    html.Main(
-                        [_kpi_tiles(), _network_card(), _timeseries_card()],
-                        className="main",
-                    ),
+                    html.Main([_kpi_tiles(), _tabs()], className="main"),
                 ],
                 className="app-body",
             ),

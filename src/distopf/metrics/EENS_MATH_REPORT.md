@@ -578,7 +578,9 @@ It never runs an OPF. The controls map to a `Scenario` and then to an `EENSConfi
 | (fixed) | | $\delta=0.25$ h (`SUBSTEP_H`), `cyclic=True` |
 | Time-step slider | | Which row of the result the KPI tiles and network figure show |
 
-The KPI tiles show "EENS per fault (kWh)" (`conditional`), "Annualized EENS (kWh/yr)" and "Step risk (kWh)", all scaled by `kwh_per_pu`.
+The KPI tiles show "Step risk (kWh)" (`step_risk`), "Total day risk (kWh)" (the sum of `step_risk` over all steps), "Annualized EENS (kWh/yr)", "EENS per fault (kWh)" (`conditional`), "Feeder length (km)" and "Faults per year" ($\Lambda=\sum_k\lambda_k$), all energies scaled by `kwh_per_pu`. Each tile has a hover tooltip with its explanation and equation. The network is colored by each zone's own EENS at the selected step, $\text{EENS}_j=\sum_k P_k\,\text{loss}_{kj}$ in kWh, where $\text{loss}_{kj}$ is the energy lost at zone $j$'s customers when zone $k$ faults (`ens_loss_matrices`). Outage lands on the faulted zone, switching on every other zone, and an island's shortfall is shared among its zones in proportion to their load. The zone values sum to the system EENS, $\sum_j\text{EENS}_j=\sum_k P_k\,\text{ENS}_k=$ step risk. Other options show it as a percentage of the zone's load, the loss if a zone faults ($\text{ENS}_k$), and the fault risk $\lambda_k\,\text{ENS}_k$ (kWh/yr).
+
+The **Math** tab (`math_detail`, `math_panel`) shows the calculation at the selected step: $\lambda_k$, shares and $P_k$ per zone; the three terms of $\text{ENS}_k$ (outage, switching, island) with what is re-supplied or islanded; each zone's contribution to the three results; the full loss matrix with each zone's EENS, its load and the percentage lost; and how the inputs move the results. Its numbers come from `ens_by_zone`, the same function `eens_series` uses, so they match the tiles.
 
 The dashboard holds the SOC **constant over the day**. Its hour-to-hour variation comes only from the load and PV profiles. It is a "what if the batteries were at X % when the fault hit" tool, not the OPF trajectory.
 

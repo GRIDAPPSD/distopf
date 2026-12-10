@@ -6,19 +6,25 @@ Energies are reported in kWh (p.u.*h * s_base / 1e3).
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 
 import distopf as opf
 from distopf.metrics.eens import (
+    HOURS_PER_YEAR,
     ISLAND_MODELS,
     EENSConfig,
     EENSInputs,
     eens_inputs,
     exponential_survival,
     lognormal_survival,
+    switching_hours,
+    zone_energy,
+    zone_storage,
 )
 
 REPAIR_DISTRIBUTIONS = ("exponential", "lognormal")
@@ -137,10 +143,125 @@ def battery_energy(data: CaseData, soc_percent: dict[str, float]) -> pd.DataFram
     return data.inputs.constant_energy(energy)
 
 
-def evaluate(data: CaseData, scenario: Scenario) -> pd.DataFrame:
-    """EENS at every step in kWh: conditional (kWh per fault), step_risk,
-    annualized (kWh/yr) and ens_fault_zone_<k> (kWh if zone k faults)."""
+def evaluate(
+    data: CaseData, scenario: Scenario, steps: list[int] | None = None
+) -> pd.DataFrame:
+    """EENS in kWh at every step (or only at the step positions in steps):
+    conditional (kWh per fault), step_risk, annualized (kWh/yr),
+    ens_fault_zone_<k> (kWh if zone k faults), ens_at_zone_<k> (kWh lost at
+    zone k this step) and load_energy_zone_<k> (zone k's load energy, kWh)."""
     frame = data.inputs.evaluate(
-        battery_energy(data, scenario.soc_percent), eens_config(scenario)
+        battery_energy(data, scenario.soc_percent), eens_config(scenario), steps=steps
     )
     return frame * data.kwh_per_pu
+
+
+def empty_batteries(scenario: Scenario) -> Scenario:
+    """The scenario with every battery at 0% SOC: the worst case, since stored
+    energy can only lower the energy not served."""
+    return dataclasses.replace(
+        scenario, soc_percent={device: 0.0 for device in scenario.soc_percent}
+    )
+
+
+@dataclass(frozen=True)
+class MathDetail:
+    """Every intermediate value behind the KPIs at one time step.
+
+    zones has one row per fault zone (index = zone id) with columns:
+    length_km, rate_per_km (faults/km/yr), faults_per_year (lambda_k),
+    share (lambda_k / total), step_probability (chance of a fault in zone k
+    during this step), outage_kwh, switching_kwh, island_kwh and ens_kwh
+    (the terms of ENS_k), conditional_kwh, annualized_kwh and step_risk_kwh
+    (zone k's contribution to each KPI) and scope (text: what is re-supplied
+    and which islands form).
+
+    loss[k, j] (kWh) is the energy lost at zone j's customers when zone k
+    faults; its row sums are ens_kwh. eens_at_zone[j] = sum_k P_k * loss[k, j]
+    (kWh in this step) sums to the step risk. load_kwh[j] is zone j's load
+    energy in this step.
+    """
+
+    time_step: object
+    delta_t_h: float
+    switching_h: float
+    total_length_km: float
+    total_faults_per_year: float
+    zones: pd.DataFrame
+    loss: pd.DataFrame
+    eens_at_zone: pd.Series
+    load_kwh: pd.Series
+
+
+def _zone_set(zone_ids) -> str:
+    return "{" + ", ".join(str(zone) for zone in sorted(zone_ids)) + "}"
+
+
+def _fault_scope(data: CaseData, usable_kwh: dict[int, float], fault_zone: int) -> str:
+    """What happens to the other zones when fault_zone faults."""
+    supplied, islands = data.inputs.zones.split(fault_zone)
+    parts = []
+    if supplied:
+        parts.append(f"re-supplied {_zone_set(supplied)}")
+    for island in islands:
+        energy = sum(usable_kwh[zone] for zone in island)
+        battery = f"{energy:,.0f} kWh usable" if energy > 0 else "no usable battery"
+        parts.append(f"island {_zone_set(island)} ({battery})")
+    return "; ".join(parts) if parts else "nothing else connected"
+
+
+def math_detail(data: CaseData, scenario: Scenario, step: int) -> MathDetail:
+    """Intermediate values of the EENS calculation at time step position step."""
+    config = eens_config(scenario)
+    inputs = data.inputs
+    zones = inputs.zones
+    energy = battery_energy(data, scenario.soc_percent)
+    matrices = {
+        name: matrix * data.kwh_per_pu
+        for name, matrix in inputs.loss_matrices(energy, config, step).items()
+    }
+    loss = sum(matrices.values())
+
+    storage = zone_storage(inputs.batteries, zones)
+    stored = zone_energy(energy, inputs.batteries, zones)[step]
+    usable = (stored - storage.e_min).clip(min=0.0) * data.kwh_per_pu
+    usable_kwh = dict(zip(zones.zones, usable))
+
+    length = pd.Series(zones.length).loc[zones.zones]
+    rate_per_km = pd.Series(scenario.fault_rate).reindex(zones.zones).fillna(0.0)
+    faults_per_year = rate_per_km * length
+    total = float(faults_per_year.sum())
+    share = faults_per_year / total
+    step_probability = 1 - np.exp(-faults_per_year * inputs.delta_t / HOURS_PER_YEAR)
+
+    ens = loss.sum(axis=1)
+    frame = pd.DataFrame(
+        {
+            "length_km": length,
+            "rate_per_km": rate_per_km,
+            "faults_per_year": faults_per_year,
+            "share": share,
+            "step_probability": step_probability,
+            "outage_kwh": matrices["outage"].sum(axis=1),
+            "switching_kwh": matrices["switching"].sum(axis=1),
+            "island_kwh": matrices["island"].sum(axis=1),
+            "ens_kwh": ens,
+            "conditional_kwh": share * ens,
+            "annualized_kwh": faults_per_year * ens,
+            "step_risk_kwh": step_probability * ens,
+            "scope": [_fault_scope(data, usable_kwh, zone) for zone in zones.zones],
+        }
+    )
+    return MathDetail(
+        time_step=inputs.times[step],
+        delta_t_h=inputs.delta_t,
+        switching_h=switching_hours(config),
+        total_length_km=float(length.sum()),
+        total_faults_per_year=total,
+        zones=frame,
+        loss=loss,
+        eens_at_zone=step_probability @ loss,
+        load_kwh=pd.Series(
+            inputs.load[step] * inputs.delta_t * data.kwh_per_pu, index=zones.zones
+        ),
+    )

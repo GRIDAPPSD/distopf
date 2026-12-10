@@ -50,9 +50,50 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 var(
 
 .main {
   display: grid;
-  grid-template-rows: auto minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-rows: auto minmax(0, 1fr);
   gap: var(--gap);
   padding: var(--gap);
+  min-height: 0;
+}
+/* Tabs under the KPI tiles ------------------------------------------------ */
+
+.tabs { display: flex; flex-direction: column; min-height: 0; }
+.tab-bar { display: flex; gap: 4px; border-bottom: 1px solid var(--border); flex: none; }
+.tab-bar .tab { flex: 0 0 auto; }
+.tab {
+  padding: 6px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+.tab:hover { color: var(--text); }
+.tab.tab-selected { color: var(--accent); border-bottom-color: var(--accent); }
+.tab-content { flex: 1; min-height: 0; padding-top: var(--gap); overflow: auto; }
+
+/* Math tab ---------------------------------------------------------------- */
+
+.math-panel { display: flex; flex-direction: column; gap: 18px; max-width: 980px; padding-bottom: 24px; }
+.math-title { margin: 0 0 6px; font-size: 14px; font-weight: 650; }
+.math-note { margin: 4px 0; font-size: 12px; color: var(--muted); }
+.math-equation { display: inline-block; margin: 2px 0 4px; padding: 3px 8px; border-radius: 4px; background: var(--accent-soft); font-size: 12.5px; white-space: pre-wrap; }
+.math-list { margin: 6px 0; padding-left: 20px; font-size: 12.5px; line-height: 1.5; }
+.math-table { border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.math-table th, .math-table td { padding: 4px 12px; text-align: right; border-bottom: 1px solid var(--border); }
+.math-table th { color: var(--muted); font-weight: 600; }
+.math-table th:first-child, .math-table td:first-child { text-align: left; }
+.math-table.wide-last th:last-child, .math-table.wide-last td:last-child { text-align: left; color: var(--muted); }
+.math-table .total td { font-weight: 650; border-top: 1px solid var(--text); }
+
+/* Network on the left, time series on the right. */
+.plots {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: var(--gap);
+  height: 100%;
   min-height: 0;
 }
 
@@ -80,10 +121,48 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 var(
 
 /* KPI tiles --------------------------------------------------------------- */
 
-.kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
-.kpi { gap: 4px; }
+/* One row. The columns are sized so the two longest labels (Annualized EENS,
+   EENS per fault) fit on one line at a typical window width. */
+.kpis {
+  display: grid;
+  grid-template-columns: 1.05fr 1.05fr 1.3fr 1.2fr 1fr 1fr;
+  gap: var(--gap);
+}
+.kpi { position: relative; gap: 0; padding: 8px 12px; }
+.kpi-primary { border-color: var(--accent); }
+.kpi-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .kpi-label { font-size: 12px; font-weight: 600; color: var(--muted); }
-.kpi-value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.kpi-value { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.kpi-primary .kpi-value { font-size: 28px; }
+
+/* ⓘ icon; the tooltip opens under the tile on hover or keyboard focus. */
+.kpi-info { color: var(--muted); font-size: 14px; line-height: 1; cursor: help; outline: none; }
+.kpi-info:hover, .kpi-info:focus { color: var(--accent); }
+.kpi-tip {
+  display: none;
+  position: absolute;
+  left: 0;
+  width: max(100%, 280px);
+  top: 100%;
+  z-index: 20;
+  margin-top: 4px;
+  padding: 10px 12px;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  cursor: default;
+}
+.kpi-info:hover .kpi-tip, .kpi-info:focus .kpi-tip { display: flex; }
+.kpi:last-child .kpi-tip { left: auto; right: 0; }  /* stay inside the window */
+.kpi-equation { align-self: flex-start; padding: 2px 6px; border-radius: 4px; background: var(--accent-soft); font-size: 12px; }
+.kpi-symbols { color: var(--muted); font-size: 11px; }
 
 /* Fields ------------------------------------------------------------------ */
 
@@ -135,7 +214,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 var(
 
 /* Graphs ------------------------------------------------------------------ */
 
-.network-card, .main > .card { gap: 8px; }
+.plots > .card { gap: 8px; }
 .network, .timeseries { flex: 1; min-height: 220px; }
 
 /* Narrow screens: stack everything and let the page scroll ---------------- */
@@ -145,6 +224,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 var(
   .app-body { grid-template-columns: minmax(0, 1fr); height: auto; }
   .sidebar { border-right: none; }
   .main { grid-template-rows: none; }
+  .plots { grid-template-columns: minmax(0, 1fr); }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .network { height: 60vh; flex: none; }
   .timeseries { height: 40vh; flex: none; }
 }
