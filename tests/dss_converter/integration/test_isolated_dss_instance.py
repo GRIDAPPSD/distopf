@@ -1,0 +1,70 @@
+"""The converters must use a private OpenDSS instance, not the process-wide one."""
+
+from pathlib import Path
+
+import pandas as pd
+from opendssdirect import dss as global_dss
+
+from distopf import CASES_DIR, create_case
+from distopf.dss_importer.csv_to_dss_converter import run_opendss
+from distopf.dss_importer.dss_to_csv_converter import DSSToCSVConverter
+
+DSS_DIR = Path(__file__).parent.parent.parent.parent / "src" / "distopf" / "cases" / "dss"
+DSS_FILE = DSS_DIR / "3Bus" / "3Bus.dss"
+
+OTHER_CIRCUIT = [
+    "Clear",
+    "New Circuit.other basekv=12.47 phases=3",
+    "New Line.other_line bus1=sourcebus bus2=other_bus phases=3 length=1 units=km",
+    "New Load.other_load bus1=other_bus phases=3 kv=12.47 kw=100 kvar=10",
+    "Set voltagebases=[12.47]",
+    "Calcvoltagebases",
+    "Solve",
+]
+
+
+def _tables(converter: DSSToCSVConverter) -> dict[str, pd.DataFrame]:
+    return {
+        "branch": converter.branch_data,
+        "bus": converter.bus_data,
+        "gen": converter.gen_data,
+        "cap": converter.cap_data,
+        "reg": converter.reg_data,
+    }
+
+
+def _other_circuit_state() -> tuple[str, list[str]]:
+    return global_dss.Circuit.Name(), list(global_dss.Circuit.AllElementNames())
+
+
+def _load_other_circuit() -> tuple[str, list[str]]:
+    for command in OTHER_CIRCUIT:
+        global_dss.Text.Command(command)
+    state = _other_circuit_state()
+    assert state[0].lower() == "other"
+    return state
+
+
+def test_conversion_ignores_and_preserves_another_loaded_circuit():
+    expected = _tables(DSSToCSVConverter(DSS_FILE))
+    state_before = _load_other_circuit()
+
+    converted = _tables(DSSToCSVConverter(DSS_FILE))
+
+    assert _other_circuit_state() == state_before
+    for name, table in expected.items():
+        pd.testing.assert_frame_equal(converted[name], table, obj=name)
+
+
+def test_run_opendss_ignores_and_preserves_another_loaded_circuit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)  # OpenDSS may write output files
+    case = create_case(CASES_DIR / "csv" / "ieee13")
+    expected = run_opendss(case).voltages
+    state_before = _load_other_circuit()
+
+    voltages = run_opendss(case).voltages
+
+    assert _other_circuit_state() == state_before
+    pd.testing.assert_frame_equal(voltages, expected)

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Iterator, Optional
 import networkx as nx
 import numpy as np
 import pandas as pd
-from opendssdirect import dss
+from opendssdirect import dss as _global_dss
 
 if TYPE_CHECKING:
     from distopf.results import PowerFlowResult
@@ -226,7 +226,8 @@ class DSSToCSVConverter:
         schedule_steps: int = 96,
         delta_to_wye: bool = False,
     ) -> None:
-        self.dss = dss
+        # Private OpenDSS instance: the global one is shared by the whole process.
+        self.dss = _global_dss.NewContext()
         self.dssfile = dssfile
         self.schedule_steps = schedule_steps
         self._shape_cache: dict[str, np.ndarray] = {}

@@ -78,7 +78,11 @@ class RegulatorProvider:
             offsets = np.arange(n_taps + 1) - neutral
             model.tap_ratio = 1.0 + np.outer(row_steps, offsets)
             model.tap_ratio_squared = model.tap_ratio**2
-            model.reg_big_m = 1e6
+            # Must exceed |v2_reg - tap_ratio_k^2 * v2| for every unselected tap,
+            # i.e. (r_max^2 - r_min^2) * v_max^2: 0.4 * 1.05^2 = 0.44 for the usual
+            # 0.9-1.1 ratio range. 10 is valid for any realistic case; a much larger
+            # M (1e6 before) only makes the problem worse-scaled.
+            model.reg_big_m = 10.0
             model.add_var(
                 "u_reg", model.reg_phase_set, model.tap_set, boolean=True, value=0.0
             )

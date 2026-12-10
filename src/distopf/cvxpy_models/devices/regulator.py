@@ -128,7 +128,11 @@ class RegulatorProvider:
             model.tap_ratio_squared = ParamDict(
                 {key: value**2 for key, value in ratios.items()}
             )
-            model.reg_big_m = 1e6
+            # Must exceed |v2_reg - tap_ratio_k^2 * v2| for every unselected tap,
+            # i.e. (r_max^2 - r_min^2) * v_max^2: 0.4 * 1.05^2 = 0.44 for the usual
+            # 0.9-1.1 ratio range. 10 is valid for any realistic case; a much larger
+            # M (1e6 before) only makes the problem worse-scaled.
+            model.reg_big_m = 10.0
             model.u_reg = VarDict(
                 index_product(model.reg_phase_set, model.tap_set, model.time_set),
                 boolean=True,
