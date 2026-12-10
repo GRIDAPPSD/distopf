@@ -265,6 +265,28 @@ def test_power_flow_result_loads_and_caps_summed_per_bus_phase(continuous, gad_c
     )
 
 
+@needs_ipopt
+def test_power_flow_result_without_some_device_types(gad_case):
+    """Empty device tables give no rows (and None when no device feeds a field)."""
+    gad_case.gen_data = gad_case.gen_data.iloc[0:0]
+    gad_case.bat_data = gad_case.bat_data.iloc[0:0]
+    model = create_lindist_model(gad_case)
+    set_objective(model, loss_objective_rule)
+    result = solve(model, "ipopt", duals=False)
+    pfr = to_power_flow_result(result, gad_case)
+    assert set(pfr.active_power_generation.name) == {"675"}  # PV only
+    assert pfr.battery_active_power is None
+    assert pfr.soc is None
+    assert not {"gen_data", "bat_data"} & set(result.devices)
+
+    gad_case.pv_data = gad_case.pv_data.iloc[0:0]
+    model = create_lindist_model(gad_case)
+    set_objective(model, loss_objective_rule)
+    pfr = to_power_flow_result(solve(model, "ipopt", duals=False), gad_case)
+    assert pfr.active_power_generation is None
+    assert pfr.reactive_power_generation is None
+
+
 @needs_highs
 def test_power_flow_result_cap_states_weighted_by_phase_rating(mixed_integer, gad_case):
     pfr = to_power_flow_result(mixed_integer, gad_case)
