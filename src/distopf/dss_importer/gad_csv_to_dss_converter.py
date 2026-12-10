@@ -66,7 +66,7 @@ import tempfile
 from dataclasses import dataclass
 from math import pi, sqrt
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -629,10 +629,10 @@ def _complex_pairs(flat) -> np.ndarray:
     return values[0::2] + 1j * values[1::2]
 
 
-def _element_terminal(element: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _element_terminal(
+    dss: Any, element: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Voltage (V), current (A) and power (kVA) of every conductor of ``element``."""
-    from opendssdirect import dss
-
     dss.Circuit.SetActiveElement(element)
     return (
         _complex_pairs(dss.CktElement.Voltages()),
@@ -642,7 +642,7 @@ def _element_terminal(element: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]
 
 
 def _branch_values(
-    row: pd.Series, bus_v_base: dict, transformers: list[_Transformer]
+    dss: Any, row: pd.Series, bus_v_base: dict, transformers: list[_Transformer]
 ) -> dict[str, tuple[complex, complex]]:
     """Per-unit (power, current) entering each phase of one branch, by phase name.
 
@@ -655,7 +655,7 @@ def _branch_values(
     name = f"{row['name']}_{int(row['fb'])}_{int(row['tb'])}"
     values = {}
     if row["type"] == "center_tap_xfmr":
-        v, i, _ = _element_terminal(f"Transformer.{name}")
+        v, i, _ = _element_terminal(dss, f"Transformer.{name}")
         i_base = s_base / bus_v_base[row["tb"]]
         v_primary = v[0] / bus_v_base[row["fb"]]
         i_s1, i_s2 = -i[2] / i_base, -i[5] / i_base
@@ -669,17 +669,17 @@ def _branch_values(
         elements = [(f"Line.{name}", _split_phases(row["phases"]))]
     i_base = s_base / bus_v_base[row["tb"]]
     for element, phases in elements:
-        _, i, s = _element_terminal(element)
+        _, i, s = _element_terminal(dss, element)
         terminal_2 = len(i) // 2
         for k, phase in enumerate(phases):
             values[phase] = (s[k] * 1e3 / s_base, -i[terminal_2 + k] / i_base)
     return values
 
 
-def _solved_bus_rows(bus: pd.DataFrame, t: int) -> tuple[list[dict], list[dict]]:
+def _solved_bus_rows(
+    dss: Any, bus: pd.DataFrame, t: int
+) -> tuple[list[dict], list[dict]]:
     """Per-unit voltage magnitude and angle (degrees) rows of the solved circuit."""
-    from opendssdirect import dss
-
     magnitudes, angles = [], []
     secondary = bus["phases"].astype(str).str.contains("s").to_numpy()
     for (i, name), is_sec in zip(bus[["id", "name"]].values, secondary):
@@ -699,7 +699,7 @@ def _solved_bus_rows(bus: pd.DataFrame, t: int) -> tuple[list[dict], list[dict]]
     return magnitudes, angles
 
 
-def _solved_branch_rows(writer: _Writer, t: int) -> dict[str, list[dict]]:
+def _solved_branch_rows(dss: Any, writer: _Writer, t: int) -> dict[str, list[dict]]:
     """Per-unit branch rows (P, Q, current magnitude, current angle) in the FBS layout."""
     case = writer.case
     bus_v_base = dict(zip(writer.bus["id"], writer.bus["v_ln_base"]))
@@ -719,7 +719,7 @@ def _solved_branch_rows(writer: _Writer, t: int) -> dict[str, list[dict]]:
             else []
         )
         for phase, (power, current) in _branch_values(
-            row, bus_v_base, transformers
+            dss, row, bus_v_base, transformers
         ).items():
             out["p"][phase] = power.real
             out["q"][phase] = power.imag
@@ -730,22 +730,20 @@ def _solved_branch_rows(writer: _Writer, t: int) -> dict[str, list[dict]]:
     return tables
 
 
-def _kva_by_node(element: str) -> dict[int, complex]:
+def _kva_by_node(dss: Any, element: str) -> dict[int, complex]:
     """Terminal-1 power (kW + j kvar into the element) at each non-ground node."""
-    from opendssdirect import dss
-
-    _, _, power = _element_terminal(element)
+    _, _, power = _element_terminal(dss, element)
     n_conductors = dss.CktElement.NumConductors()
     nodes = dss.CktElement.NodeOrder()[:n_conductors]
     return {n: p for n, p in zip(nodes, power[:n_conductors]) if n != 0}
 
 
-def _device_kva(device: _Device) -> complex:
+def _device_kva(dss: Any, device: _Device) -> complex:
     """Power into all elements of a device (kW + j kvar)."""
-    return sum(sum(_kva_by_node(e).values()) for e, _ in device.elements)
+    return sum(sum(_kva_by_node(dss, e).values()) for e, _ in device.elements)
 
 
-def _load_rows(devices: list[_Device]) -> pd.DataFrame:
+def _load_rows(dss: Any, devices: list[_Device]) -> pd.DataFrame:
     """Per-phase P and Q (pu, consumption positive) of every load device."""
     rows = []
     for device in devices:
@@ -755,7 +753,7 @@ def _load_rows(devices: list[_Device]) -> pd.DataFrame:
         }
         row.update({f"{k}_{ph}": 0.0 for k in "pq" for ph in LOAD_PHASES})
         for element, phases in device.elements:
-            for node, kva in _kva_by_node(element).items():
+            for node, kva in _kva_by_node(dss, element).items():
                 phase = next(ph for ph in phases if PHASE_NODE[ph] == node)
                 row[f"p_{phase}"] += kva.real / device.kva_base
                 row[f"q_{phase}"] += kva.imag / device.kva_base
@@ -781,42 +779,42 @@ def _device_frame(devices: list[_Device], values, columns: list[str]) -> pd.Data
     )
 
 
-def _injection(device: _Device) -> tuple[float, float]:
+def _injection(dss: Any, device: _Device) -> tuple[float, float]:
     """Injected (P, Q) in pu: OpenDSS reports power into the element."""
-    kva = -_device_kva(device)
+    kva = -_device_kva(dss, device)
     return kva.real / device.kva_base, kva.imag / device.kva_base
 
 
-def _capacitor_state(device: _Device) -> tuple[float, float]:
+def _capacitor_state(dss: Any, device: _Device) -> tuple[float, float]:
     """Injected Q (pu) and the on/off state of a capacitor."""
-    from opendssdirect import dss
-
     dss.Capacitors.Name(device.elements[0][0].split(".", 1)[1])
-    return _injection(device)[1], float(dss.Capacitors.States()[0])
+    return _injection(dss, device)[1], float(dss.Capacitors.States()[0])
 
 
-def _regulator_tap(device: _Device) -> tuple[int]:
+def _regulator_tap(dss: Any, device: _Device) -> tuple[int]:
     """Tap position of a regulator from its winding-2 ratio."""
-    from opendssdirect import dss
-
     dss.Transformers.Name(device.elements[0][0].split(".", 1)[1])
     dss.Transformers.Wdg(2)
     return (round((dss.Transformers.Tap() - 1) / device.step),)
 
 
-def _device_results(devices: list[_Device]) -> dict[str, pd.DataFrame]:
+def _device_results(dss: Any, devices: list[_Device]) -> dict[str, pd.DataFrame]:
     """Read-back frames of the solved circuit, one per device table."""
     by_table = {
         table: [d for d in devices if d.table == table] for table in DEVICE_TABLES
     }
     results = {}
     for table in ("pv_data", "gen_data", "bat_data"):
-        results[table] = _device_frame(by_table[table], _injection, ["p", "q"])
+        results[table] = _device_frame(
+            by_table[table], lambda d: _injection(dss, d), ["p", "q"]
+        )
     results["cap_data"] = _device_frame(
-        by_table["cap_data"], _capacitor_state, ["q", "u"]
+        by_table["cap_data"], lambda d: _capacitor_state(dss, d), ["q", "u"]
     )
-    results["reg_data"] = _device_frame(by_table["reg_data"], _regulator_tap, ["tap"])
-    results["load_data"] = _load_rows(by_table["load_data"])
+    results["reg_data"] = _device_frame(
+        by_table["reg_data"], lambda d: _regulator_tap(dss, d), ["tap"]
+    )
+    results["load_data"] = _load_rows(dss, by_table["load_data"])
     return results
 
 
@@ -840,17 +838,19 @@ def run_opendss_gad(
     ``gen_data``/``pv_data``/``bat_data``/``reg_data`` frames can be passed back as
     ``setpoints``.
     """
-    from opendssdirect import dss
+    from opendssdirect import dss as global_dss
 
+    # Private OpenDSS instance, so other circuits loaded in the process are untouched.
+    dss = global_dss.NewContext()
     with tempfile.TemporaryDirectory() as tmp:
         writer, t = _build(gad_case, t, setpoints)
         path = Path(tmp) / "gad.dss"
         path.write_text("\n".join([*writer.lines, ""]))
         dss.Text.Command("Clear")
         dss.Text.Command(f"Redirect {path}")
-    magnitudes, angles = _solved_bus_rows(gad_case.bus_data, t)
-    branch = _solved_branch_rows(writer, t)
-    devices = _device_results(writer.devices)
+    magnitudes, angles = _solved_bus_rows(dss, gad_case.bus_data, t)
+    branch = _solved_branch_rows(dss, writer, t)
+    devices = _device_results(dss, writer.devices)
     return (
         PowerFlowResult(
             voltages=pd.DataFrame(magnitudes),

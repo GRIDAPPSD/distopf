@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 import networkx as nx
 import numpy as np
 import pandas as pd
-from opendssdirect import dss
+from opendssdirect import dss as _global_dss
 
 from distopf.dss_importer.gad_devices.capacitor import extract_capacitor
 from distopf.dss_importer.gad_devices.generator import extract_generator
@@ -176,7 +176,8 @@ class GadDSSToCSVConverter:
         if shape not in _SHAPES:
             raise ValueError(f"shape must be one of {sorted(_SHAPES)}, got {shape!r}")
         self.shape = shape
-        self.dss = dss
+        # Private OpenDSS instance: the global one is shared by the whole process.
+        self.dss = _global_dss.NewContext()
         self.dssfile = dssfile
         self.schedule_steps = schedule_steps
         self._shape_cache: dict[str, np.ndarray] = {}
