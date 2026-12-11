@@ -87,7 +87,7 @@ Each leg uses the tool that the previous leg validated. Every leg returns a `Pow
 |---|---|---|---|
 | L1 converter | `conversion_error(dss_file, converter="gad", t, open_lines)` | FBS on the converted case vs OpenDSS on the original model | equal to the old converter, e.g. 4e-4 pu V on ieee123_30der |
 | L2 FBS | `fbs_vs_opendss(gad_case, t, setpoints=None)` | FBS (`to_fbs_case`) vs OpenDSS on the GAD writer's export | 1e-6 to 2e-4 pu V |
-| L3 OPF | `opf_vs_fbs(gad_case, result, t=None)` | OPF voltages/flows vs FBS with the OPF setpoints | LinDist 2e-3 pu V; BranchFlow 5e-4 pu V |
+| L3 OPF | `opf_vs_fbs(gad_case, result, t=None)` | OPF voltages/flows vs FBS with the OPF setpoints | LinDist 2e-3 pu V; BranchFlow 4e-4 pu V (3e-8 on a balanced line) |
 
 - The writer also gives the inputs for an OpenDSS replay of the OPF.
   - `gad_case_to_dss(gad_case, path, t, setpoints)` writes the case.
@@ -111,5 +111,4 @@ Each leg uses the tool that the previous leg validated. Every leg returns a `Pow
   - `vminpu`/`vmaxpu` load model switching;
   - LDC `R`/`X` and `reversible`;
   - InvControl curves.
-- **Known model gap.** The BranchFlow voltage-drop equation subtracts the `|Z|^2 l` terms instead of adding them, the same as in `pyomo_models`. On a balanced line this gives 3.9e-3 pu against 3e-8 with the sign flipped. See the strict xfail in `test_validation_chain.py`.
 - **Not ported to this package:** `run_opf`/`Case` wiring, the CVXPY mirrors, and the `mpssd`/`capacity_expansion` extensions (copied, but not wired or tested).

@@ -18,12 +18,10 @@ L3, ``opf_vs_fbs``: an OPF result vs FBS with the OPF's device setpoints.
 * LinDist is linearised, so the error is the LinDist error (2e-3 pu voltage on
   ieee123); the GAD model must be no worse than pyomo_models' LinDist.
 * BranchFlow needs the current angle differences ``d`` from a power flow
-  (``set_current_angles``). Its voltage-drop equation subtracts the
-  ``|Z|^2 l`` terms instead of adding them (pyomo_models has the same sign), so
-  on a balanced line the voltages are 3.9e-3 pu off; with the sign flipped they
-  are 3e-8. That check is a strict xfail until the sign is fixed in both
-  packages. On ieee123 the error is 5e-4 pu (4e-4 with the sign flipped: the
-  rest is the 120-degree voltage-angle approximation on an unbalanced feeder).
+  (``set_current_angles``). On a balanced line it matches FBS to 3e-8 pu
+  voltage (3.9e-3 before the |Z I|^2 sign fix in the voltage drop). On ieee123
+  the error is 4e-4 pu voltage, 1.4e-4 P, 2e-4 Q: the 120-degree voltage-angle
+  approximation on an unbalanced feeder.
 * The FBS replay of the OPF setpoints agrees with the OpenDSS replay through
   the GAD writer to the L2 level, and OpenDSS reads back the setpoints.
 """
@@ -257,23 +255,10 @@ def _test_line() -> GadCase:
 
 
 @needs_ipopt
-def test_branchflow_flows_match_fbs_on_a_balanced_line():
+def test_branchflow_matches_fbs_on_a_balanced_line():
     gad_case = _test_line()
-    error = opf_vs_fbs(gad_case, solve_branchflow(gad_case))
-    assert error.max_dp <= 2e-4  # 8e-5 measured; 5e-7 with the sign fixed
-    assert error.max_dq <= 5e-4  # 2e-4 measured; 3e-7 with the sign fixed
-
-
-@needs_ipopt
-@pytest.mark.xfail(
-    strict=True,
-    reason="BranchFlow voltage drop subtracts the |Z|^2 l terms (pyomo_models too); "
-    "3.9e-3 pu off, 3e-8 with the sign flipped",
-)
-def test_branchflow_voltages_match_fbs_on_a_balanced_line():
-    gad_case = _test_line()
-    error = opf_vs_fbs(gad_case, solve_branchflow(gad_case))
-    assert error.max_dv <= 1e-5
+    # 3.4e-8 pu voltage, 5e-7 P, 3.3e-7 Q measured.
+    assert_within(opf_vs_fbs(gad_case, solve_branchflow(gad_case)), 1e-6, 1e-5)
 
 
 @cache
@@ -286,8 +271,8 @@ def _branchflow_q_control():
 def test_branchflow_matches_fbs_on_ieee123():
     gad_case, result = _branchflow_q_control()
     assert str(result.results.solver.termination_condition) == "optimal"
-    # 5.0e-4 pu voltage, 1.8e-5 pu P, 2.5e-4 pu Q measured (see module docstring).
-    assert_within(opf_vs_fbs(gad_case, result), 1e-3, 5e-4)
+    # 4.0e-4 pu voltage, 1.4e-4 pu P, 2.0e-4 pu Q measured (see module docstring).
+    assert_within(opf_vs_fbs(gad_case, result), 5e-4, 3e-4)
 
 
 @needs_ipopt
