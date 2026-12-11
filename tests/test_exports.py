@@ -167,6 +167,17 @@ class TestAllExports:
         assert "fbs_solve" in opf.__all__
         assert "FBS" in opf.__all__
 
+    def test_dss_importer_exports_the_gad_converter_writer_and_validation(self):
+        import distopf.dss_importer as dss_importer
+        from distopf.dss_importer import gad_csv_to_dss_converter, validation
+
+        assert dss_importer.run_opendss_gad is gad_csv_to_dss_converter.run_opendss_gad
+        assert dss_importer.gad_case_to_dss is gad_csv_to_dss_converter.gad_case_to_dss
+        for name in ("conversion_error", "fbs_vs_opendss", "opf_vs_fbs"):
+            assert getattr(dss_importer, name) is getattr(validation, name)
+            assert name in dss_importer.__all__
+        assert "GadDSSToCSVConverter" in dss_importer.__all__
+
     def test_pyomo_models_all(self):
         """Test pyomo_models.__all__ contains key exports."""
         import distopf.pyomo_models as pyo_opf

@@ -8,6 +8,9 @@ from opendssdirect import dss as global_dss
 from distopf import CASES_DIR, create_case
 from distopf.dss_importer.csv_to_dss_converter import run_opendss
 from distopf.dss_importer.dss_to_csv_converter import DSSToCSVConverter
+from distopf.dss_importer.gad_csv_to_dss_converter import run_opendss_gad
+from distopf.dss_importer.gad_dss_to_csv_converter import GadDSSToCSVConverter
+from distopf.gad_models.common.case import GadCase
 
 DSS_DIR = Path(__file__).parent.parent.parent.parent / "src" / "distopf" / "cases" / "dss"
 # Has regulators, capacitors and loads, so every table is exercised.
@@ -69,3 +72,43 @@ def test_run_opendss_ignores_and_preserves_another_loaded_circuit(
 
     assert _other_circuit_state() == state_before
     pd.testing.assert_frame_equal(voltages, expected)
+
+
+def _gad_tables(gad_case: GadCase) -> dict[str, pd.DataFrame]:
+    return {
+        name: getattr(gad_case, name)
+        for name in ("branch_data", "bus_data", "schedules", "load_data", "reg_data")
+    }
+
+
+def test_gad_conversion_ignores_and_preserves_another_loaded_circuit():
+    expected = _gad_tables(GadDSSToCSVConverter(DSS_FILE).to_gad_case())
+    state_before = _load_other_circuit()
+
+    converted = _gad_tables(GadDSSToCSVConverter(DSS_FILE).to_gad_case())
+
+    assert _other_circuit_state() == state_before
+    for name, table in expected.items():
+        pd.testing.assert_frame_equal(converted[name], table, obj=name)
+
+
+def test_run_opendss_gad_ignores_and_preserves_another_loaded_circuit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)  # OpenDSS may write output files
+    gad_case = GadDSSToCSVConverter(DSS_FILE).to_gad_case()
+    expected = run_opendss_gad(gad_case)[0].voltages
+    state_before = _load_other_circuit()
+
+    voltages = run_opendss_gad(gad_case)[0].voltages
+
+    assert _other_circuit_state() == state_before
+    pd.testing.assert_frame_equal(voltages, expected)
+
+
+def test_old_and_gad_converters_keep_separate_circuits():
+    old = DSSToCSVConverter(DSS_DIR / "3Bus" / "3Bus.dss")
+    gad = GadDSSToCSVConverter(DSS_FILE)
+
+    assert old.dss.Circuit.Name() != gad.dss.Circuit.Name()
+    assert len(old.dss.Circuit.AllBusNames()) < len(gad.dss.Circuit.AllBusNames())
