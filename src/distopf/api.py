@@ -1077,7 +1077,7 @@ class Case:
             raise RuntimeError("No schedules available in this case.")
         from distopf.plot import plot_schedules
 
-        return plot_schedules(self.schedules)
+        return plot_schedules(self.schedules, delta_t=self.delta_t)
 
     # -------------------------------------------------------------------------
     # Case Modification Methods

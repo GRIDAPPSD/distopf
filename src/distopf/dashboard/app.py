@@ -7,9 +7,13 @@ whenever either changes; every view that depends on them listens to it.
 
 from __future__ import annotations
 
+import io
 import logging
+import re
+import tempfile
 import threading
 import webbrowser
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -53,12 +57,24 @@ from distopf.dashboard.layout import (
     SUMMARY_TAB,
     build_layout,
     comparison_summary,
+    control_code,
+    disabled_options,
     line_width_options,
     objective_options,
     pinned_list,
+    result_view,
+    schedule_info,
     solver_options,
     header_status,
     summary_tables,
+)
+from distopf.dashboard.units import (
+    PER_UNIT,
+    PHYSICAL,
+    UNIT_OPTIONS,
+    can_show_physical,
+    relabel_units,
+    to_physical_units,
 )
 from distopf.plot import CURRENT_LINE_WIDTHS, plot_bus_timeseries
 from distopf.report import comparison_tabs, report_tabs
@@ -162,21 +178,35 @@ def load_case(
     n_steps: Optional[int] = 1,
     modifications: Optional[dict[str, Optional[float]]] = None,
     disable: Optional[list[str]] = None,
+    delta_t: Optional[float] = 1,
+    start_soc: Optional[float] = None,
 ) -> Case:
     """Create a case and apply the non-empty ``Case.modify`` arguments.
 
     ``disable`` names ``create_case`` ignore flags without the prefix, e.g.
     ``["bat", "schedule"]`` -> ``ignore_bat=True, ignore_schedule=True``.
+    ``delta_t`` is hours per step. ``start_soc`` (percent) replaces every
+    battery's starting state of charge.
     """
+    if delta_t is not None and delta_t <= 0:
+        raise ValueError("Time resolution must be positive.")
+    if start_soc is not None and not 0 <= start_soc <= 100:
+        raise ValueError("Starting SOC must be between 0 and 100 %.")
     ignore: dict[str, Any] = {f"ignore_{name}": True for name in disable or []}
     case = create_case(
-        source, start_step=int(start_step or 0), n_steps=int(n_steps or 1), **ignore
+        source,
+        start_step=int(start_step or 0),
+        n_steps=int(n_steps or 1),
+        delta_t=delta_t or 1,
+        **ignore,
     )
     changes: dict[str, Any] = {
         k: v for k, v in (modifications or {}).items() if v is not None
     }
     if changes:
         case.modify(**changes)
+    if start_soc is not None and len(case.bat_data) > 0:
+        case.bat_data["start_soc"] = start_soc / 100
     return case
 
 
@@ -191,9 +221,13 @@ def run_case(
     solver: Optional[str] = None,
     pf_solver: str = "fbs",
     target: Optional[str] = None,
+    battery_control: Optional[str] = None,
 ) -> PowerFlowResult:
     """Run OPF (``analysis="opf"``) or power flow (``"pf"``) on ``case``.
 
+    ``control_variable`` ("", "P", "Q" or "PQ") sets every generator's control
+    for this run; ``battery_control`` does the same for batteries and keeps the
+    case's own values when None. The case itself is not changed.
     ``solver`` is passed to ``run_opf`` only when set, so an empty value keeps
     the wrapper's default. ``pf_solver`` is ``"fbs"`` or ``"opendss"``.
     ``target`` is the text of the Target field, used by target objectives.
@@ -208,6 +242,7 @@ def run_case(
     return case.run_opf(
         objective,
         gen_control=control_variable,
+        bat_control=battery_control,
         control_capacitors="capacitors" in mi_controls,
         control_regulators="regulators" in mi_controls,
         formulation=formulation,
@@ -251,8 +286,72 @@ def override_note(case: Optional[Case], parameter: str) -> tuple[str, str, str]:
     return f"⚠ mixed {low:g}–{high:g}", "note warning", tooltip
 
 
+def _error_note(text: str) -> html.Span:
+    return html.Span(text, className="error")
+
+
+def short_error(error: Exception) -> str:
+    """One short line for an exception; the full text goes to the log."""
+    text = str(error).strip()
+    if "infeasible" in text.lower():
+        return "Infeasible"
+    first_line = text.splitlines()[0] if text else type(error).__name__
+    return first_line if len(first_line) <= 70 else first_line[:67] + "..."
+
+
+def failure_note(result: PowerFlowResult) -> str:
+    """Minimal note for a run that did not converge."""
+    condition = f"{result.termination_condition} {result.solver_status}".lower()
+    return "Infeasible" if "infeasible" in condition else "Did not converge"
+
+
+def _clock_label(step: int, delta_t: float) -> str:
+    """``HH:MM`` for a time step (hours may pass 24 on long runs)."""
+    minutes = round(step * delta_t * 60)
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def result_archive(result: PowerFlowResult) -> bytes:
+    """Zip of ``result.save()``: result tables, metrics and the input case."""
+    buffer = io.BytesIO()
+    with tempfile.TemporaryDirectory() as folder:
+        result.save(folder)
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(Path(folder).rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(folder))
+    return buffer.getvalue()
+
+
+def start_soc_note(case: Optional[Case]) -> str:
+    """The case's starting SOC in percent, e.g. ``case: 50``."""
+    if case is None or len(case.bat_data) == 0 or "start_soc" not in case.bat_data:
+        return ""
+    values = case.bat_data["start_soc"].astype(float) * 100
+    low, high = values.min(), values.max()
+    return f"case: {low:g}" if np.isclose(low, high) else f"case: {low:g}-{high:g}"
+
+
+def display_units(result: Optional[PowerFlowResult], units: str) -> str:
+    """The requested units, or per-unit when ``result`` cannot be converted."""
+    return PHYSICAL if units == PHYSICAL and can_show_physical(result) else PER_UNIT
+
+
+def _display(result: PowerFlowResult, units: str) -> PowerFlowResult:
+    return (
+        to_physical_units(result)
+        if display_units(result, units) == PHYSICAL
+        else result
+    )
+
+
 def _run_message(result: PowerFlowResult) -> str:
-    parts = [f"{result.solver}: {result.termination_condition or result.solver_status}"]
+    if result.result_type == "opf":
+        parts = [
+            f"{result.solver}: {result.termination_condition or result.solver_status}"
+        ]
+    else:  # a power flow has no solver status
+        parts = [result.solver]
     if result.objective_value is not None:
         parts.append(f"objective {result.objective_value:.6g}")
     if result.solve_time is not None:
@@ -285,9 +384,18 @@ def _selection_inputs(tab: str, comparing: bool) -> set[str]:
     return set()
 
 
-def _slider_marks(steps: list[int]) -> dict[int, str]:
+def _unit_options(result: Optional[PowerFlowResult]) -> list[dict]:
+    """Units toggle choices; physical units are greyed out when unavailable."""
+    available = result is None or can_show_physical(result)
+    return [
+        {**option, "disabled": option["value"] == PHYSICAL and not available}
+        for option in UNIT_OPTIONS
+    ]
+
+
+def _slider_marks(steps: list[int], delta_t: float) -> dict[int, str]:
     stride = max(1, len(steps) // 12)
-    return {t: str(t) for t in steps[::stride]}
+    return {t: _clock_label(t, delta_t) for t in steps[::stride]}
 
 
 def _message_figure(text: str) -> go.Figure:
@@ -431,6 +539,55 @@ def create_app(
         return (hidden, {}) if analysis == "pf" else ({}, hidden)
 
     @app.callback(
+        Output("n-steps", "value"),
+        Output("end-step", "value"),
+        Input("start-step", "value"),
+        Input("n-steps", "value"),
+        Input("end-step", "value"),
+        prevent_initial_call=True,
+    )
+    def link_step_fields(start_step, n_steps, end_step):
+        """Steps and End step describe one window: editing either sets the other
+        (End step is the last step included)."""
+        start_step = int(start_step or 0)
+        if ctx.triggered_id == "end-step":
+            if end_step is None:
+                return no_update, no_update
+            n_steps = max(1, int(end_step) - start_step + 1)
+            return n_steps, start_step + n_steps - 1
+        if not n_steps:
+            return no_update, no_update
+        return no_update, start_step + int(n_steps) - 1
+
+    @app.callback(
+        Output("start-soc-field", "style"),
+        Input("case-enable", "value"),
+    )
+    def show_start_soc(enabled):
+        return {} if "bat" in (enabled or []) else {"display": "none"}
+
+    @app.callback(
+        Output("start-soc-note", "children"),
+        Input("version", "data"),
+    )
+    def show_start_soc_note(_version):
+        return start_soc_note(state.case)
+
+    @app.callback(
+        Output("schedule-info", "children"),
+        Input("version", "data"),
+    )
+    def show_schedule_info(_version):
+        return schedule_info(state.case)
+
+    @app.callback(
+        Output("exact-method-field", "style"),
+        Input("show-exact", "value"),
+    )
+    def show_exact_method(show_exact):
+        return {} if show_exact else {"display": "none"}
+
+    @app.callback(
         Output("version", "data"),
         Output("status", "children"),
         Output("case-dirty", "data", allow_duplicate=True),
@@ -440,6 +597,7 @@ def create_app(
         State("case-path", "data"),
         State("start-step", "value"),
         State("n-steps", "value"),
+        State("delta-t", "value"),
         State("load-mult", "value"),
         State("gen-mult", "value"),
         State("v-min", "value"),
@@ -447,16 +605,19 @@ def create_app(
         State("v-swing", "value"),
         State("cvr-p", "value"),
         State("cvr-q", "value"),
-        State("case-disable", "value"),
+        State("case-enable", "value"),
+        State("start-soc", "value"),
         State("analysis", "value"),
         State("objective", "value"),
-        State("control-variable", "value"),
+        State("gen-control", "value"),
+        State("bat-control", "value"),
         State("formulation", "value"),
         State("wrapper", "value"),
         State("mi-controls", "value"),
         State("solver", "value"),
         State("pf-solver", "value"),
-        State("result-view", "value"),
+        State("show-exact", "value"),
+        State("exact-method", "value"),
         State("target", "value"),
         State("version", "data"),
         State("case-dirty", "data"),
@@ -469,6 +630,7 @@ def create_app(
         path,
         start_step,
         n_steps,
+        delta_t,
         load_mult,
         gen_mult,
         v_min,
@@ -476,22 +638,26 @@ def create_app(
         v_swing,
         cvr_p,
         cvr_q,
-        disable,
+        enabled,
+        start_soc,
         analysis,
         objective,
-        control_variable,
+        gen_control,
+        bat_control,
         formulation,
         wrapper,
         mi_controls,
         solver,
         pf_solver,
-        result_view,
+        show_exact,
+        exact_method,
         target,
         version,
         case_dirty,
     ):
         messages = []
         # This is the UI boundary: report any failure instead of crashing the app.
+        # The page gets a short note; the full error goes to the log.
         try:
             # Run reloads the case when its form fields changed since the last load.
             if ctx.triggered_id == "load-button" or case_dirty or state.case is None:
@@ -504,14 +670,18 @@ def create_app(
                     cvr_p=cvr_p,
                     cvr_q=cvr_q,
                 )
+                disable = disabled_options(enabled)
                 state.case = load_case(
                     resolve_case_source(builtin, path),
                     start_step,
                     n_steps,
                     modifications,
                     disable,
+                    delta_t,
+                    start_soc,
                 )
-                state.case_label = case_label(state.case, modifications, disable)
+                labelled = {**modifications, "start_soc": start_soc}
+                state.case_label = case_label(state.case, labelled, disable)
                 state.run_label = ""
                 state.clear_results()
                 case_dirty = False
@@ -523,39 +693,43 @@ def create_app(
                     state.case,
                     analysis,
                     objective,
-                    control_variable,
+                    control_code(gen_control),
                     formulation,
                     wrapper,
                     mi_controls,
                     solver,
                     pf_solver,
                     target,
+                    battery_control=control_code(bat_control),
                 )
                 state.clear_results()
                 state.result = result
                 state.view = "opf"
                 state.run_label = result.run_label
+                if not result.converged:
+                    return version + 1, _error_note(failure_note(result)), case_dirty
                 messages.append(_run_message(result))
                 if analysis == "opf":
                     state.opf_result = result
-                    if result_view != "opf":
-                        state.show(result_view)
+                    view = result_view(show_exact, exact_method)
+                    if view != "opf":
+                        state.show(view)
                         messages.append(f"Exact {_run_message(state.result)}")
         except Exception as exc:
             logger.exception("Dashboard load/run failed")
-            messages.append(f"Error: {exc}")
-            error = html.Span(" ".join(messages), className="error")
-            return version + 1, error, case_dirty
+            return version + 1, _error_note(short_error(exc)), case_dirty
         return version + 1, " ".join(messages), case_dirty
 
     @app.callback(
         Output("version", "data", allow_duplicate=True),
         Output("status", "children", allow_duplicate=True),
-        Input("result-view", "value"),
+        Input("show-exact", "value"),
+        Input("exact-method", "value"),
         State("version", "data"),
         prevent_initial_call=True,
     )
-    def switch_result_view(view, version):
+    def switch_result_view(show_exact, exact_method, version):
+        view = result_view(show_exact, exact_method)
         if state.opf_result is None:
             return no_update, no_update  # nothing to switch until an OPF has run
         # UI boundary: e.g. OpenDSS can fail on a case it cannot represent.
@@ -563,7 +737,7 @@ def create_app(
             state.show(view)
         except Exception as exc:
             logger.exception("Exact power flow (%s) failed", view)
-            return no_update, html.Span(f"Error: {exc}", className="error")
+            return no_update, _error_note(short_error(exc))
         return version + 1, f"Showing {_VIEW_LABELS[view].lower()}."
 
     @app.callback(
@@ -587,6 +761,27 @@ def create_app(
         return no_update, no_update
 
     @app.callback(
+        Output("download", "data"),
+        Input("download-current", "n_clicks"),
+        Input({"type": "download-pin", "index": ALL}, "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def download_results(_current_clicks, _pin_clicks):
+        trigger = ctx.triggered_id
+        if trigger == "download-current":
+            result, label = state.result, state.current_label()
+        elif isinstance(trigger, dict) and ctx.triggered[0]["value"]:
+            pin = next((p for p in state.pinned if p.pin_id == trigger["index"]), None)
+            result, label = (pin.result, pin.label) if pin else (None, "")
+        else:  # re-rendered buttons also fire with n_clicks=None
+            return no_update
+        if result is None:
+            return no_update
+        archive = result_archive(result)
+        name = re.sub(r"[^\w.-]+", "_", label).strip("_") or "results"
+        return dcc.send_bytes(lambda buffer: buffer.write(archive), f"{name}.zip")
+
+    @app.callback(
         Output("time-step", "min"),
         Output("time-step", "max"),
         Output("time-step", "marks"),
@@ -603,12 +798,21 @@ def create_app(
         Output("network-run", "options"),
         Output("network-run", "value"),
         Output("network-run-field", "style"),
+        Output("download-current", "disabled"),
+        Output("units", "options"),
+        Output("units", "value"),
         Input("version", "data"),
         State("result-tabs", "value"),
-        State("result-view", "value"),
+        State("show-exact", "value"),
+        State("exact-method", "value"),
         State("network-run", "value"),
+        State("units", "value"),
     )
-    def refresh_views(_version, current_tab, view, run_shown):
+    def refresh_views(
+        _version, current_tab, show_exact, exact_method, run_shown, units
+    ):
+        view = result_view(show_exact, exact_method)
+        delta_t = state.case.delta_t if state.case is not None else 1
         steps = time_steps(state.result)
         slider_style = {} if len(steps) > 1 else {"display": "none"}
         first, last = (steps[0], steps[-1]) if steps else (0, 0)
@@ -638,7 +842,7 @@ def create_app(
         return (
             first,
             last,
-            _slider_marks(steps),
+            _slider_marks(steps, delta_t),
             first,
             slider_style,
             bus_options,
@@ -649,6 +853,9 @@ def create_app(
             state.result is None or len(state.pinned) >= MAX_PINNED,
             line_width_options(state.result),
             *_network_run_choice(state, run_shown),
+            state.result is None,
+            _unit_options(state.result),
+            display_units(state.result, units) if state.result is not None else units,
         )
 
     @app.callback(
@@ -739,9 +946,12 @@ def create_app(
         Input("bus-select", "value"),
         Input("time-step", "value"),
         Input("version", "data"),
-        State("result-view", "value"),
+        Input("units", "value"),
+        State("show-exact", "value"),
+        State("exact-method", "value"),
     )
-    def render_tab(tab, bus_id, t, _version, view):
+    def render_tab(tab, bus_id, t, _version, units, show_exact, exact_method):
+        view = result_view(show_exact, exact_method)
         # Several inputs can change in one call (e.g. on page load), so skip only
         # when the bus/time selection is all that changed and this tab ignores it.
         comparing = state.result is not None and bool(state.pinned)
@@ -759,19 +969,29 @@ def create_app(
                     state.runs_to_compare(),
                     state.baseline,
                 )
-            tables = summary_tables(state.case, state.result)
+            shown_units = display_units(state.result, units)
+            shown = state.result and _display(state.result, shown_units)
+            tables = summary_tables(state.case, shown, shown_units)
             label = _shown_view_label(view)
             banner = [html.P(f"Showing: {label}.", className="banner")] if label else []
             return html.Div([*banner, html.Div(tables, className="tables")])
         if state.result is None:
             return html.P("Run the case to see results.", className="hint")
-        runs = state.runs_to_compare()
+        shown_units = display_units(state.result, units)
+        shown = _display(state.result, shown_units)
+        runs = {k: _display(r, units) for k, r in state.runs_to_compare().items()}
+
+        def styled(fig: go.Figure) -> go.Figure:
+            return dashboard_style(
+                relabel_units(fig) if shown_units == PHYSICAL else fig
+            )
+
         if tab == SELECTED_BUS_TAB:
             if bus_id is None:
                 return html.P("Click a bus on the network.", className="hint")
-            figure = plot_bus_timeseries(runs if comparing else state.result, bus_id, t)
-            return dcc.Graph(figure=dashboard_style(figure))
-        if tab not in report_tabs(state.result):
+            figure = plot_bus_timeseries(runs if comparing else shown, bus_id, t)
+            return dcc.Graph(figure=styled(figure))
+        if tab not in report_tabs(shown):
             return no_update
         # UI boundary: show a plotting failure in the tab instead of a blank 500.
         try:
@@ -780,11 +1000,11 @@ def create_app(
                 tabs = comparison_tabs(runs, state.baseline, t, primary=CURRENT_LABEL)
                 figures = tabs[tab]() if tab in tabs else []
             else:
-                figures = report_tabs(state.result)[tab]()
+                figures = report_tabs(shown)[tab]()
         except Exception as exc:
             logger.exception("Dashboard could not draw the %s tab", tab)
             return html.P(f"Could not draw {tab}: {exc}", className="error hint")
-        return [dcc.Graph(figure=dashboard_style(fig)) for fig in figures]
+        return [dcc.Graph(figure=styled(fig)) for fig in figures]
 
     def _shown_view_label(view: str) -> Optional[str]:
         """Label for an exact power flow view, None when showing plain results."""

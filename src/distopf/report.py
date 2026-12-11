@@ -109,23 +109,39 @@ def _case_label(result: PowerFlowResult) -> str | None:
     return result.case.name if result.case is not None else None
 
 
-def summary_rows(result: PowerFlowResult) -> list[tuple[str, str]]:
-    """Label/value pairs describing the run (solver, status, objective, ...)."""
+def _step_range(v: pd.DataFrame | None) -> str:
+    """First and last time step of a result table, e.g. ``12 to 15``."""
+    if v is None or "t" not in v.columns or len(v) == 0:
+        return "0"
+    first, last = int(v["t"].min()), int(v["t"].max())
+    return str(first) if first == last else f"{first} to {last}"
+
+
+def summary_rows(
+    result: PowerFlowResult, voltage_unit: str = "p.u."
+) -> list[tuple[str, str]]:
+    """Label/value pairs describing the run (solver, status, objective, ...).
+
+    Status is a dash for power flow runs, which have no solver status.
+    ``voltage_unit`` only labels the voltage range; pass a result whose
+    voltages are in that unit.
+    """
     v = result.voltages
-    n_steps = v["t"].nunique() if v is not None and "t" in v.columns else 1
+    is_opf = result.result_type == "opf"
+    status = (result.termination_condition or result.solver_status) if is_opf else "–"
     rows = [
         ("Case", _case_label(result) or "n/a"),
         ("Solver", result.solver),
         ("Result type", result.result_type),
         ("Converged", str(result.converged)),
-        ("Status", result.termination_condition or result.solver_status),
+        ("Status", status),
     ]
     if result.objective_value is not None:
         rows.append(("Objective", f"{result.objective_value:.6g}"))
     if result.solve_time is not None:
         rows.append(("Solve time", f"{result.solve_time:.3f} s"))
-    rows.append(("Time steps", str(n_steps)))
-    rows.append(("Voltage range (p.u.)", _voltage_range(v)))
+    rows.append(("Step range", _step_range(v)))
+    rows.append((f"Voltage range ({voltage_unit})", _voltage_range(v)))
     return rows
 
 
@@ -172,8 +188,10 @@ def case_s_base(case) -> float | None:
     return values.pop() if len(values) == 1 else None
 
 
-def totals_table(result: PowerFlowResult) -> TotalsTable | None:
+def totals_table(result: PowerFlowResult, per_unit: bool = False) -> TotalsTable | None:
     """System totals in kW/kvar when the case has one s_base, otherwise p.u.
+
+    ``per_unit=True`` forces p.u.
 
     Single-step results get one ``Value`` column; multi-step results get
     ``Min``/``Mean``/``Max`` over time steps. Returns None without totals.
@@ -181,7 +199,7 @@ def totals_table(result: PowerFlowResult) -> TotalsTable | None:
     totals = result.system_totals()
     if totals.empty:
         return None
-    s_base = case_s_base(result.case)
+    s_base = None if per_unit else case_s_base(result.case)
     if s_base is not None:
         scale, decimals, number_format = s_base / 1e3, 1, "{:,.1f}"
         units = {"p": "kW", "q": "kvar"}
@@ -189,7 +207,9 @@ def totals_table(result: PowerFlowResult) -> TotalsTable | None:
     else:
         scale, decimals, number_format = 1.0, 4, "{:.4f}"
         units = {"p": "p.u.", "q": "p.u."}
-        caption = "System totals (p.u.; no single s_base in case data)"
+        caption = "System totals (p.u.)"
+        if not per_unit:
+            caption = "System totals (p.u.; no single s_base in case data)"
 
     if len(totals) == 1:
         stats = {"Value": totals.iloc[0]}

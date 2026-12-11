@@ -451,7 +451,8 @@ class PowerFlowResult:
             raise RuntimeError("No battery results available.")
         from distopf.plot import plot_batteries
 
-        return plot_batteries(self.battery_active_power, self.soc)
+        delta_t = self.case.delta_t if self.case is not None else None
+        return plot_batteries(self.battery_active_power, self.soc, delta_t=delta_t)
 
     def plot_schedules(self):
         """Plot time-series schedules from the associated case.

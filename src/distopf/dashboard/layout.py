@@ -19,16 +19,20 @@ from dash import dcc, get_asset_url, html
 from distopf import CASES_DIR
 from distopf.api import Case, available_solvers, formulation_wrappers
 from distopf.dashboard.compare import MAX_PINNED, PinnedRun
+from distopf.dashboard.units import PER_UNIT, UNIT_OPTIONS
 from distopf.solver_support import WRAPPER_OBJECTIVES, solver_supports
 from distopf.report import comparison_table, summary_rows, totals_table
 from distopf.utils.results_comparison import split_by_network
 from distopf.results import PowerFlowResult
 
-CONTROL_VARIABLES = [
-    {"label": "None", "value": ""},
-    {"label": "P", "value": "P"},
-    {"label": "Q", "value": "Q"},
-    {"label": "PQ", "value": "PQ"},
+# Checkbox values for generator and battery control; "P" and "Q" together mean "PQ".
+CONTROL_OPTIONS = [
+    {"label": "Active power (P)", "value": "P"},
+    {"label": "Reactive power (Q)", "value": "Q"},
+]
+MI_CONTROL_OPTIONS = [
+    {"label": "Switch capacitors", "value": "capacitors"},
+    {"label": "Control regulators", "value": "regulators"},
 ]
 PF_SOLVERS = [
     {"label": "FBS (forward-backward sweep)", "value": "fbs"},
@@ -44,6 +48,7 @@ CASE_INPUTS = [
     ("case-path", "data"),
     ("start-step", "value"),
     ("n-steps", "value"),
+    ("delta-t", "value"),
     ("load-mult", "value"),
     ("gen-mult", "value"),
     ("v-min", "value"),
@@ -51,7 +56,8 @@ CASE_INPUTS = [
     ("v-swing", "value"),
     ("cvr-p", "value"),
     ("cvr-q", "value"),
-    ("case-disable", "value"),
+    ("case-enable", "value"),
+    ("start-soc", "value"),
 ]
 # Override fields that replace a per-bus case value: input id -> Case.modify arg.
 OVERRIDE_FIELDS = {
@@ -61,14 +67,29 @@ OVERRIDE_FIELDS = {
     "cvr-p": "cvr_p",
     "cvr-q": "cvr_q",
 }
-# "Disable" checklist values -> create_case ignore_* flags.
-DISABLE_OPTIONS = {
+# "Enable" checklist values -> create_case ignore_* flags (unchecked = ignored).
+ENABLE_OPTIONS = {
     "schedule": "Schedules",
     "gen": "Generators",
     "bat": "Batteries",
     "cap": "Capacitors",
     "reg": "Regulators",
 }
+
+
+def disabled_options(enabled: Optional[list[str]]) -> list[str]:
+    """The ``ENABLE_OPTIONS`` keys that are unchecked, e.g. ``["bat"]``."""
+    return [name for name in ENABLE_OPTIONS if name not in (enabled or [])]
+
+
+def control_code(selected: Optional[list[str]]) -> str:
+    """Checked P/Q boxes as a control variable: ``""``, ``"P"``, ``"Q"`` or ``"PQ"``."""
+    return "".join(letter for letter in "PQ" if letter in (selected or []))
+
+
+def result_view(show_exact: Optional[list[str]], method: Optional[str]) -> str:
+    """``"opf"`` or, when "Show exact power flow results" is checked, its method."""
+    return method if show_exact and method else "opf"
 
 
 def builtin_case_names() -> list[str]:
@@ -89,13 +110,16 @@ def _field(label: str, component, note_id: Optional[str] = None) -> html.Label:
     return html.Label(children, className="field")
 
 
-def _number(component_id: str, value=None, step="any", placeholder="") -> dcc.Input:
+def _number(
+    component_id: str, value=None, step="any", placeholder="", debounce=False
+) -> dcc.Input:
     return dcc.Input(
         id=component_id,
         type="number",
         value=value,
         step=step,
         placeholder=placeholder,
+        debounce=debounce,
         className="input",
     )
 
@@ -131,9 +155,10 @@ def _segmented(component_id: str, options, value) -> dcc.RadioItems:
 
 def _case_card(initial_case: Optional[Case]) -> html.Section:
     # Start the form in sync with a preloaded case so Run matches what it shows.
-    initial_builtin, start_step, n_steps = None, 0, 1
+    initial_builtin, start_step, n_steps, delta_t = None, 0, 1, 1
     if initial_case is not None:
         start_step, n_steps = initial_case.start_step, initial_case.n_steps
+        delta_t = initial_case.delta_t
         if initial_case.name in builtin_case_names():
             initial_builtin = initial_case.name
     return _card(
@@ -184,15 +209,33 @@ def _case_card(initial_case: Optional[Case]) -> html.Section:
         html.Div(
             [
                 _field("Start step", _number("start-step", start_step, step=1)),
+                _field(
+                    "End step",
+                    _number(
+                        "end-step", start_step + n_steps - 1, step=1, debounce=True
+                    ),
+                ),
                 _field("Steps", _number("n-steps", n_steps, step=1)),
+                _field("Time resolution (h)", _number("delta-t", delta_t)),
             ],
             className="grid-2",
+        ),
+        html.Div(
+            schedule_info(initial_case), id="schedule-info", className="schedule-info"
         ),
         html.Button("Load case", id="load-button", className="button"),
     )
 
 
-def _modify_card() -> html.Details:
+def _modify_card(initial_case: Optional[Case]) -> html.Details:
+    ignored = {
+        "schedule": initial_case is not None and initial_case.ignore_schedule,
+        "gen": initial_case is not None and initial_case.ignore_gen,
+        "bat": initial_case is not None and initial_case.ignore_bat,
+        "cap": initial_case is not None and initial_case.ignore_cap,
+        "reg": initial_case is not None and initial_case.ignore_reg,
+    }
+    enabled = [name for name in ENABLE_OPTIONS if not ignored[name]]
     overrides = [
         ("V min", "v-min"),
         ("V max", "v-max"),
@@ -226,18 +269,41 @@ def _modify_card() -> html.Details:
                 className="grid-2",
             ),
             _field(
-                "Disable",
+                "Enable",
                 dcc.Checklist(
-                    id="case-disable",
+                    id="case-enable",
                     options=[
                         {"label": label, "value": value}
-                        for value, label in DISABLE_OPTIONS.items()
+                        for value, label in ENABLE_OPTIONS.items()
                     ],
-                    value=[],
+                    value=enabled,
                     className="checklist",
                 ),
             ),
+            # Shown only while batteries are enabled.
+            html.Div(
+                _field(
+                    "Starting SOC (%)",
+                    _number("start-soc", placeholder="case", step=1),
+                    note_id="start-soc-note",
+                ),
+                id="start-soc-field",
+                style={} if "bat" in enabled else {"display": "none"},
+            ),
         ],
+    )
+
+
+def _control_row(label: str, component_id: str, options, value) -> html.Div:
+    """A named row of control checkboxes."""
+    return html.Div(
+        [
+            html.Span(label, className="control-label"),
+            dcc.Checklist(
+                id=component_id, options=options, value=value, className="checklist"
+            ),
+        ],
+        className="control-row",
     )
 
 
@@ -269,15 +335,6 @@ def _run_card() -> html.Section:
                                 "objective",
                                 objective_options("pyomo"),
                                 "loss_min",
-                                clearable=False,
-                            ),
-                        ),
-                        _field(
-                            "Control",
-                            _dropdown(
-                                "control-variable",
-                                CONTROL_VARIABLES,
-                                "PQ",
                                 clearable=False,
                             ),
                         ),
@@ -322,30 +379,48 @@ def _run_card() -> html.Section:
                     note_id="solver-note",
                 ),
                 _field(
-                    "Show results",
-                    _segmented(
-                        "result-view",
+                    "Control",
+                    html.Div(
                         [
-                            {"label": "OPF", "value": "opf"},
-                            {"label": "Exact FBS", "value": "fbs"},
-                            {"label": "Exact OpenDSS", "value": "opendss"},
+                            _control_row(
+                                "Generators", "gen-control", CONTROL_OPTIONS, ["P", "Q"]
+                            ),
+                            _control_row(
+                                "Batteries", "bat-control", CONTROL_OPTIONS, ["P"]
+                            ),
+                            _control_row(
+                                "Mixed-integer", "mi-controls", MI_CONTROL_OPTIONS, []
+                            ),
                         ],
-                        "opf",
+                        className="control-group",
                     ),
                 ),
-                html.P(
-                    "Exact views rerun power flow with the OPF setpoints; switch "
-                    "any time after a run.",
-                    className="hint-text",
-                ),
                 dcc.Checklist(
-                    id="mi-controls",
+                    id="show-exact",
                     options=[
-                        {"label": "Switch capacitors", "value": "capacitors"},
-                        {"label": "Control regulators", "value": "regulators"},
+                        {"label": "Show exact power flow results", "value": "exact"}
                     ],
                     value=[],
                     className="checklist",
+                ),
+                # Shown while "Show exact power flow results" is checked.
+                html.Div(
+                    [
+                        _field(
+                            "Method",
+                            _dropdown(
+                                "exact-method", PF_SOLVERS, "fbs", clearable=False
+                            ),
+                        ),
+                        html.P(
+                            "Reruns power flow with the OPF setpoints; change the "
+                            "method any time after a run.",
+                            className="hint-text",
+                        ),
+                    ],
+                    id="exact-method-field",
+                    className="stack",
+                    style={"display": "none"},
                 ),
             ],
         ),
@@ -430,10 +505,26 @@ def _compare_card() -> html.Section:
             placeholder="Label (optional)",
             className="input",
         ),
-        html.Button(
-            "Pin current result", id="pin-button", className="button", disabled=True
+        html.Div(
+            [
+                html.Button(
+                    "Pin current result",
+                    id="pin-button",
+                    className="button",
+                    disabled=True,
+                ),
+                html.Button(
+                    "Download current",
+                    id="download-current",
+                    className="button",
+                    disabled=True,
+                    title="Save the shown result (tables, metrics, input case) as a zip",
+                ),
+            ],
+            className="grid-2",
         ),
         html.Div(id="pinned-list", className="pinned-list"),
+        dcc.Download(id="download"),
     )
 
 
@@ -445,6 +536,12 @@ def pinned_list(pinned: list[PinnedRun]) -> list:
         html.Div(
             [
                 html.Span(pin.label, title=pin.label, className="pin-label"),
+                html.Button(
+                    "⤓",
+                    id={"type": "download-pin", "index": pin.pin_id},
+                    className="unpin",
+                    title="Download this result as a zip",
+                ),
                 html.Button(
                     "×",
                     id={"type": "unpin", "index": pin.pin_id},
@@ -473,7 +570,7 @@ def sidebar(initial_case: Optional[Case]) -> html.Aside:
     return html.Aside(
         [
             _case_card(initial_case),
-            _modify_card(),
+            _modify_card(initial_case),
             _run_card(),
             _compare_card(),
             _run_footer(),
@@ -512,7 +609,7 @@ def _network_card() -> html.Section:
         className="toolbar",
     )
     timeline = html.Div(
-        _field("Time step", dcc.Slider(id="time-step", min=0, max=0, step=1)),
+        _field("Time", dcc.Slider(id="time-step", min=0, max=0, step=1)),
         id="time-step-container",
         className="timeline",
     )
@@ -531,6 +628,11 @@ def _network_card() -> html.Section:
 def _results_card() -> html.Section:
     return html.Section(
         [
+            html.Div(
+                _segmented("units", UNIT_OPTIONS, PER_UNIT),
+                className="units-toggle",
+                title="Show voltages and powers per-unit or in kV, kW and kVAr",
+            ),
             dcc.Tabs(
                 id="result-tabs",
                 value=SUMMARY_TAB,
@@ -595,10 +697,65 @@ def _table(
     )
 
 
+def step_range(first_step: int, n_steps: int) -> str:
+    """Time steps covered by a case, e.g. ``12 to 15``."""
+    last_step = first_step + n_steps - 1
+    return str(first_step) if n_steps == 1 else f"{first_step} to {last_step}"
+
+
+def schedule_info(case: Optional[Case]) -> list:
+    """Hours of schedule data in the case and a min/mean/max line per profile."""
+    if case is None:
+        return [html.Span("Load a case to see its schedule.", className="note")]
+    if case.ignore_schedule:
+        return [html.Span("Schedules disabled.", className="note")]
+    profiles = [c for c in case.schedules.columns if c != "time"]
+    if len(case.schedules) == 0 or not profiles:
+        return [html.Span("No schedule data.", className="note")]
+    hours = len(case.schedules) * case.delta_t
+    first, last = int(case.schedules.index.min()), int(case.schedules.index.max())
+    lines = [
+        html.Span(
+            f"Schedule: {hours:g} h of data, steps {first} to {last}, "
+            f"{len(profiles)} profiles",
+            className="note",
+        )
+    ]
+    if case.start_step + case.n_steps - 1 > last:
+        lines.append(
+            html.Span("⚠ Case window runs past the schedule.", className="note warning")
+        )
+    rows = [
+        html.Tr(
+            [
+                html.Th(name),
+                *[
+                    html.Td(f"{value:.3g}")
+                    for value in (
+                        case.schedules[name].min(),
+                        case.schedules[name].mean(),
+                        case.schedules[name].max(),
+                    )
+                ],
+            ]
+        )
+        for name in profiles
+    ]
+    header = html.Tr([html.Th(h) for h in ("Profile", "Min", "Mean", "Max")])
+    lines.append(html.Table([header, *rows], className="summary schedule-table"))
+    return lines
+
+
 def summary_tables(
-    case: Optional[Case], result: Optional[PowerFlowResult]
+    case: Optional[Case],
+    result: Optional[PowerFlowResult],
+    units: str = PER_UNIT,
 ) -> list[html.Table]:
-    """The report header tables, or basic case facts before a run."""
+    """The report header tables, or basic case facts before a run.
+
+    ``result`` should already be in the display ``units`` (see
+    ``distopf.dashboard.units``); ``units`` picks the labels and totals.
+    """
     if case is None:
         return []
     if result is None:
@@ -606,12 +763,14 @@ def summary_tables(
             ["Case", case.name or "n/a"],
             ["Buses", str(len(case.bus_data))],
             ["Branches", str(len(case.branch_data))],
-            ["Time steps", str(case.n_steps)],
+            ["Step range", step_range(case.start_step, case.n_steps)],
             ["Status", "Not run"],
         ]
         return [_table("Case", [], rows)]
-    tables = [_table("Run", [], [list(row) for row in summary_rows(result)])]
-    totals = totals_table(result)
+    voltage_unit = "p.u." if units == PER_UNIT else "kV"
+    rows = [list(row) for row in summary_rows(result, voltage_unit)]
+    tables = [_table("Run", [], rows)]
+    totals = totals_table(result, per_unit=units == PER_UNIT)
     if totals is not None:
         tables.append(_table(totals.caption, totals.header, totals.rows, "totals"))
     return tables
@@ -676,9 +835,14 @@ def header_status(
         return "No case loaded", "chip"
     name = case.name or "case"
     if result is None:
-        return f"{name} · {case.n_steps} steps · not run", "chip"
-    status = result.termination_condition or result.solver_status
-    parts = [name, view_label or f"{result.result_type.upper()} {status}"]
+        return (
+            f"{name} · steps {step_range(case.start_step, case.n_steps)} · not run",
+            "chip",
+        )
+    kind = result.result_type.upper()
+    if result.result_type == "opf":
+        kind += f" {result.termination_condition or result.solver_status}"
+    parts = [name, view_label or kind]
     if result.objective_value is not None:
         parts.append(f"objective {result.objective_value:.4g}")
     if result.solve_time is not None:

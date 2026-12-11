@@ -288,3 +288,13 @@ table.totals tr:first-of-type th { border-bottom: 1px solid var(--border); font-
   .network { height: 60vh; flex: none; }
   .results-card { min-height: 60vh; }
 }
+
+/* Control checkboxes, units toggle and schedule summary ------------------- */
+
+.control-group { display: flex; flex-direction: column; gap: 6px; }
+.control-row { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; }
+.control-label { font-size: 12.5px; color: var(--text); }
+.units-toggle { display: flex; justify-content: flex-end; padding: 8px 12px 0; }
+.schedule-info { display: flex; flex-direction: column; gap: 4px; }
+table.schedule-table { font-size: 11.5px; }
+table.schedule-table th, table.schedule-table td { padding: 1px 10px 1px 0; }

@@ -19,6 +19,7 @@ from distopf.dashboard.figures import (  # noqa: E402
     network_figure,
 )
 from distopf.dashboard.layout import summary_tables  # noqa: E402
+from distopf.report import summary_rows  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -91,8 +92,12 @@ def test_bus_detail_rows_follow_devices_at_bus(battery_case_and_result):
 def test_summary_tables_before_and_after_run(battery_case_and_result):
     case, result = battery_case_and_result
     assert [t.children[0].children for t in summary_tables(case, None)] == ["Case"]
-    captions = [t.children[0].children for t in summary_tables(case, result)]
+    captions = [
+        t.children[0].children for t in summary_tables(case, result, "physical")
+    ]
     assert captions == ["Run", "System totals (s_base = 1,000 kVA)"]
+    captions = [t.children[0].children for t in summary_tables(case, result, "pu")]
+    assert captions == ["Run", "System totals (p.u.)"]
 
 
 LOAD_OR_RUN = "..version.data...status.children...case-dirty.data"
@@ -128,10 +133,12 @@ def _post_callback(client, output_prefix, inputs, state, changed):
 
 def _press(client, button, case_fields, case_dirty=False, version=0, view="opf"):
     """Press Load or Run with the given case form fields and default run options."""
-    # analysis, objective, control, formulation, wrapper, mi-controls,
-    # solver, pf-solver, result-view, target
+    # analysis, objective, gen-control, bat-control, formulation, wrapper,
+    # mi-controls, solver, pf-solver, show-exact, exact-method, target
+    show_exact = [] if view == "opf" else ["exact"]
     run_options = [
-        *["opf", "loss_min", "PQ", "lindist", "pyomo", [], "", "fbs", view, None]
+        *["opf", "loss_min", ["P", "Q"], ["P"], "lindist", "pyomo", [], "", "fbs"],
+        *[show_exact, "fbs" if view == "opf" else view, None],
     ]
     clicks = [1, None] if button == "load" else [None, 1]
     return _post_callback(
@@ -144,9 +151,13 @@ def _press(client, button, case_fields, case_dirty=False, version=0, view="opf")
 
 
 def _case_fields(name, n_steps=1, path=None):
-    # builtin, path, start, n_steps, load_mult, gen_mult, v_min, v_max,
-    # v_swing, cvr_p, cvr_q, disable
-    return [name, path, 0, n_steps, None, None, None, None, None, None, None, []]
+    # builtin, path, start, n_steps, delta_t, load_mult, gen_mult, v_min, v_max,
+    # v_swing, cvr_p, cvr_q, enable, start_soc
+    enabled = ["schedule", "gen", "bat", "cap", "reg"]
+    return [
+        *[name, path, 0, n_steps, 1, None, None, None, None, None, None, None],
+        *[enabled, None],
+    ]
 
 
 def test_run_button_loads_and_solves_case():
@@ -177,7 +188,7 @@ def test_run_keeps_preloaded_case_when_form_untouched():
     _press(app.server.test_client(), "run", _case_fields(None), case_dirty=False)
 
     assert app.state.case is case
-    assert app.state.result.case is case
+    assert app.state.result.case.name == case.name
 
 
 def test_failed_load_reports_error_instead_of_raising():
@@ -187,7 +198,7 @@ def test_failed_load_reports_error_instead_of_raising():
 
     status = response["status"]["children"]["props"]
     assert status["className"] == "error"
-    assert status["children"].startswith("Error:")
+    assert status["children"].startswith("Path does not exist")  # short, no traceback
     assert app.state.case is None
 
 
@@ -199,8 +210,8 @@ def test_summary_tab_renders_when_several_inputs_change_at_once():
     response = _post_callback(
         client,
         "tab-content.children",
-        ["Summary", None, 0, 1],
-        ["opf"],
+        ["Summary", None, 0, 1, "pu"],
+        [[], "fbs"],
         ["time-step.value", "result-tabs.value", "version.data"],
     )
     content = response["tab-content"]["children"]["props"]["children"]
@@ -216,8 +227,8 @@ def test_bus_change_does_not_rebuild_other_tabs(battery_case_and_result):
     response = _post_callback(
         client,
         "tab-content.children",
-        ["Power Flows", 12, 0, 1],
-        ["opf"],
+        ["Power Flows", 12, 0, 1, "pu"],
+        [[], "fbs"],
         ["bus-select.value"],
     )
     assert response == {}
@@ -486,3 +497,155 @@ def test_browse_reports_when_no_dialog_can_open(monkeypatch):
     status = response["status"]["children"]["props"]
     assert status["className"] == "error"
     assert "Cannot open a file dialog" in status["children"]
+
+
+# ---------------------------------------------------------------------------
+# Dashboard polish: units, steps, enable boxes, SOC, errors, downloads
+# ---------------------------------------------------------------------------
+
+
+def test_step_fields_stay_linked():
+    client = create_app().server.test_client()
+
+    def link(start, n_steps, end, changed):
+        response = _post_callback(
+            client, "n-steps.value", [start, n_steps, end], [], [f"{changed}.value"]
+        )
+        return response.get("n-steps", {}).get("value"), response.get(
+            "end-step", {}
+        ).get("value")
+
+    # End step is the last step included: start 12 with 4 steps ends at 15.
+    assert link(12, 4, 0, "n-steps") == (None, 15)
+    assert link(12, 1, 15, "end-step") == (4, 15)
+    assert link(12, 1, 5, "end-step") == (1, 12)  # never before the start
+
+
+def test_load_case_sets_time_resolution_and_start_soc():
+    case = load_case(
+        resolve_case_source("ieee123_bat", None), 0, 4, delta_t=0.5, start_soc=30
+    )
+    assert case.delta_t == 0.5
+    assert (case.bat_data["start_soc"] == 0.3).all()
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        load_case(resolve_case_source("ieee123_bat", None), start_soc=130)
+
+
+def test_run_case_sets_battery_and_generator_control():
+    case = load_case(resolve_case_source("ieee123_bat", None), 0, 2)
+    before = case.bat_data["control_variable"].copy()
+    result = run_case(
+        case, "opf", "loss_min", "Q", "lindist", "pyomo", battery_control="PQ"
+    )
+    assert (result.case.bat_data["control_variable"] == "PQ").all()
+    assert (result.case.gen_data["control_variable"] == "Q").all()
+    assert (case.bat_data["control_variable"] == before).all()  # case unchanged
+
+
+def test_control_checkboxes_map_to_control_codes():
+    from distopf.dashboard.layout import control_code, disabled_options, result_view
+
+    assert control_code([]) == ""
+    assert control_code(["Q", "P"]) == "PQ"
+    assert disabled_options(["gen", "cap"]) == ["schedule", "bat", "reg"]
+    assert result_view([], "opendss") == "opf"
+    assert result_view(["exact"], "opendss") == "opendss"
+
+
+def test_power_flow_summary_shows_dash_for_status_and_step_range():
+    case = load_case(resolve_case_source("ieee123_bat", None), 12, 4)
+    rows = dict(summary_rows(case.run_pf()))
+    assert rows["Status"] == "–"
+    assert rows["Step range"] == "12 to 15"
+    assert "Time steps" not in rows
+    opf_rows = dict(summary_rows(run_case(case, "opf", "loss_min", "", "lindist")))
+    assert opf_rows["Status"] not in ("–", "")
+
+
+def test_short_error_hides_details():
+    from distopf.dashboard.app import short_error
+
+    assert short_error(
+        ValueError("Problem is INFEASIBLE" + chr(10) + "long solver log")
+    ) == ("Infeasible")
+    assert short_error(ValueError("bad thing" + chr(10) + "traceback")) == "bad thing"
+    assert len(short_error(ValueError("x" * 500))) <= 70
+
+
+def test_failed_run_shows_only_a_short_note():
+    app = create_app()
+    client = app.server.test_client()
+    fields = _case_fields("ieee13")
+    fields[5] = 100  # load multiplier far beyond what the network can serve
+    status = _press(client, "run", fields)["status"]["children"]["props"]
+    assert status["className"] == "error"
+    assert len(status["children"]) <= 70
+
+
+def test_physical_units_scale_voltages_and_power():
+    from distopf.dashboard.units import (
+        relabel_units,
+        to_physical_units,
+    )
+
+    case = load_case(resolve_case_source("ieee13", None))
+    result = case.run_pf()
+    physical = to_physical_units(result)
+    base_kv = case.bus_data.set_index("id")["v_ln_base"] / 1e3
+    first = result.voltages.iloc[0]
+    assert physical.voltages.iloc[0]["a"] == pytest.approx(
+        first["a"] * base_kv[first["id"]]
+    )
+    s_base_kva = case.bus_data["s_base"].iloc[0] / 1e3
+    flows = result.active_power_flows.a
+    assert physical.active_power_flows.a.iloc[0] == pytest.approx(
+        flows.iloc[0] * s_base_kva
+    )
+    assert result.voltages.iloc[0]["a"] == first["a"]  # original untouched
+
+    fig = relabel_units(physical.plot_voltage_vs_distance())
+    titles = [a.title.text for a in fig.select_yaxes() if a.title.text]
+    assert any("kV" in t for t in titles) and not any("p.u." in t for t in titles)
+
+
+def test_time_series_plots_use_clock_time():
+    case = load_case(resolve_case_source("ieee123_bat", None), 12, 4, delta_t=0.5)
+    result = run_case(case, "opf", "loss_min", "PQ", "lindist", "pyomo")
+    fig = result.plot_system_timeseries()
+    assert str(fig.data[0].x[0]) == "2000-01-01T06:00:00.000000000"
+    assert fig.layout.xaxis2.title.text == "Time of day"
+    assert fig.layout.xaxis2.tickformat == "%H:%M"
+    bus_fig = result.plot_bus(10, t=13)
+    assert "Time of day" in {a.title.text for a in bus_fig.select_xaxes()}
+
+
+def test_schedule_info_reports_hours_of_data():
+    from distopf.dashboard.layout import schedule_info
+
+    case = load_case(resolve_case_source("ieee123_bat", None), 0, 4, delta_t=0.5)
+    first_line = schedule_info(case)[0].children
+    assert first_line.startswith(f"Schedule: {len(case.schedules) * 0.5:g} h of data")
+    assert schedule_info(None)[0].children.startswith("Load a case")
+
+
+def test_download_current_and_pinned_results(two_ieee13_runs):
+    import io
+    import zipfile
+
+    from distopf.dashboard.app import result_archive
+
+    _, result, _ = two_ieee13_runs
+    with zipfile.ZipFile(io.BytesIO(result_archive(result))) as archive:
+        names = archive.namelist()
+    assert "voltages.csv" in names and "solver_metrics.json" in names
+
+    app = create_app(case=result.case, result=result)
+    client = app.server.test_client()
+    response = _post_callback(
+        client,
+        "download.data",
+        [1, []],
+        [],
+        ["download-current.n_clicks"],
+    )
+    assert response["download"]["data"]["filename"].endswith(".zip")

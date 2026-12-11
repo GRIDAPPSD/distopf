@@ -73,7 +73,50 @@ def _label_distance_axis(fig: go.Figure, n_panels: int) -> None:
     fig.update_xaxes(title_text="Hops from source", row=1, col=(n_panels + 1) // 2)
 
 
-def plot_schedules(schedules: pd.DataFrame) -> go.Figure:
+_CLOCK_EPOCH = pd.Timestamp("2000-01-01")  # midnight of "day 1" for clock axes
+
+
+def clock_times(steps, delta_t: Optional[float]):
+    """Time-step numbers as clock times (``delta_t`` hours per step, from midnight).
+
+    Without ``delta_t`` the step numbers are returned unchanged, so plots fall
+    back to a step axis.
+    """
+    if delta_t is None:
+        return steps
+    hours = np.asarray(steps, dtype=float) * delta_t
+    return _CLOCK_EPOCH + pd.to_timedelta(hours, unit="h")
+
+
+def _label_time_axis(fig: go.Figure, delta_t: Optional[float], **rows) -> None:
+    """Title the time axis; clock times show as ``HH:MM`` (``Day d HH:MM`` past 24 h).
+
+    ``rows`` (e.g. ``row=2, col=1``) selects the x-axes, as for ``update_xaxes``.
+    """
+    if delta_t is None:
+        fig.update_xaxes(title_text="Time step", **rows)
+        return
+    times = pd.to_datetime(
+        [x for trace in fig.data if trace.x is not None for x in trace.x]
+    )
+    span_days = (times.max() - times.min()).total_seconds() / 86400 if len(times) else 0
+    tick_format = "%H:%M" if span_days < 1 else "Day %-d %H:%M"
+    fig.update_xaxes(
+        title_text="Time of day" if span_days < 1 else "Time",
+        type="date",
+        tickformat=tick_format,
+        **rows,
+    )
+
+
+def _case_delta_t(result: PowerFlowResult) -> Optional[float]:
+    """Hours per step of the result's case, None when the case is unknown."""
+    return result.case.delta_t if result.case is not None else None
+
+
+def plot_schedules(
+    schedules: pd.DataFrame, delta_t: Optional[float] = None
+) -> go.Figure:
     """
     Plot time-series schedules as faceted line plots.
 
@@ -85,6 +128,8 @@ def plot_schedules(schedules: pd.DataFrame) -> go.Figure:
     ----------
     schedules : pd.DataFrame
         DataFrame with a 'time' column and arbitrary number of schedule columns
+    delta_t : float, optional
+        Hours per time step. When given, the x-axis shows clock time.
 
     Returns
     -------
@@ -92,6 +137,7 @@ def plot_schedules(schedules: pd.DataFrame) -> go.Figure:
         Faceted line plot with one row per schedule variable
     """
     df = schedules.copy()
+    df["time"] = clock_times(df["time"], delta_t)
     variables = [col for col in df.columns if col != "time"]
 
     df_melted = df.melt(id_vars="time")
@@ -118,6 +164,7 @@ def plot_schedules(schedules: pd.DataFrame) -> go.Figure:
     # Reverse the order to match facet row ordering
     for i, variable in enumerate(reversed(variables), 1):
         fig.update_yaxes(title_text=variable, matches=None, row=i, col=1)
+    _label_time_axis(fig, delta_t, row=1, col=1)
 
     return fig
 
@@ -829,7 +876,9 @@ def plot_polar(p: pd.DataFrame, q: pd.DataFrame, t=None) -> go.Figure:
     return fig
 
 
-def plot_batteries(p: pd.DataFrame, soc: pd.DataFrame) -> go.Figure:
+def plot_batteries(
+    p: pd.DataFrame, soc: pd.DataFrame, delta_t: Optional[float] = None
+) -> go.Figure:
     df = p.copy()
     p_last = df.loc[df.t == df.t.max(), :].copy()
     p_last.loc[:, "t"] = df.t.max() + 1
@@ -842,9 +891,10 @@ def plot_batteries(p: pd.DataFrame, soc: pd.DataFrame) -> go.Figure:
     df.drop(["a", "b", "c"], axis=1)
     soc["variable"] = "soc"
     df = pd.concat([df, soc])
+    df["time"] = clock_times(df["t"], delta_t)
     fig = px.line(
         df,
-        x="t",
+        x="time",
         y="value",
         facet_row="variable",
         color="name",
@@ -860,6 +910,7 @@ def plot_batteries(p: pd.DataFrame, soc: pd.DataFrame) -> go.Figure:
         yaxis=dict(matches=None),  # Make bottom y-axis independent
         yaxis2=dict(matches=None),  # Make top y-axis independent
     )
+    _label_time_axis(fig, delta_t)
 
     return fig
 
@@ -928,6 +979,7 @@ def _system_timeseries_single(result: PowerFlowResult) -> go.Figure:
         subplot_titles=["Voltage envelope", "System totals"][:n_rows],
     )
 
+    delta_t = _case_delta_t(result)
     by_t = v.groupby("t")[phases]
     colors = px.colors.qualitative.Plotly
     for i, ph in enumerate(phases):
@@ -935,7 +987,7 @@ def _system_timeseries_single(result: PowerFlowResult) -> go.Figure:
             series = getattr(by_t, stat)()[ph]
             fig.add_trace(
                 go.Scatter(
-                    x=series.index,
+                    x=clock_times(series.index, delta_t),
                     y=series.to_numpy(),
                     mode="lines+markers",
                     name=f"V {stat} {ph.upper()}",
@@ -951,7 +1003,7 @@ def _system_timeseries_single(result: PowerFlowResult) -> go.Figure:
             quantity, part = column.rsplit("_", 1)
             fig.add_trace(
                 go.Scatter(
-                    x=totals.index,
+                    x=clock_times(totals.index, delta_t),
                     y=totals[column].to_numpy(),
                     mode="lines+markers",
                     name=f"{quantity.capitalize()} {part.upper()}",
@@ -962,7 +1014,7 @@ def _system_timeseries_single(result: PowerFlowResult) -> go.Figure:
             )
         fig.update_yaxes(title_text="Power (p.u.)", row=2, col=1)
 
-    fig.update_xaxes(title_text="Time step", row=n_rows, col=1)
+    _label_time_axis(fig, delta_t, row=n_rows, col=1)
     return fig
 
 
@@ -977,6 +1029,7 @@ def _system_timeseries_comparison(runs: dict[str, PowerFlowResult]) -> go.Figure
         rows=4, cols=1, shared_xaxes=True, subplot_titles=titles, vertical_spacing=0.06
     )
     for i, (label, result) in enumerate(runs.items()):
+        delta_t = _case_delta_t(result)
         v = result.voltages
         by_t = v.groupby("t")[[ph for ph in _PHASE_ORDER if ph in v.columns]]
         totals = result.system_totals()
@@ -991,7 +1044,7 @@ def _system_timeseries_comparison(runs: dict[str, PowerFlowResult]) -> go.Figure
                 continue
             fig.add_trace(
                 go.Scatter(
-                    x=values.index,
+                    x=clock_times(values.index, delta_t),
                     y=values.to_numpy(),
                     mode="lines+markers",
                     name=label,
@@ -1002,7 +1055,7 @@ def _system_timeseries_comparison(runs: dict[str, PowerFlowResult]) -> go.Figure
                 row=row,
                 col=1,
             )
-    fig.update_xaxes(title_text="Time step", row=4, col=1)
+    _label_time_axis(fig, _case_delta_t(next(iter(runs.values()))), row=4, col=1)
     fig.update_layout(height=900, title="System over time — runs compared")
     return fig
 
@@ -1076,6 +1129,7 @@ def plot_bus_timeseries(
     runs = _as_runs(data)
     comparing = len(runs) > 1
     first = next(iter(runs.values()))
+    delta_t = _case_delta_t(first)
     from_name = _first(
         _rows_for(first.active_power_flows, "tb", bus_id), "from_name", "parent"
     )
@@ -1126,7 +1180,7 @@ def plot_bus_timeseries(
                     continue
                 fig.add_trace(
                     go.Scatter(
-                        x=soc["t"],
+                        x=clock_times(soc["t"], delta_t),
                         y=soc["value"] * 100,
                         mode="lines+markers",
                         name="SOC",
@@ -1148,7 +1202,7 @@ def plot_bus_timeseries(
                     line = dict(color=_PHASE_COLORS[ph])
                 fig.add_trace(
                     go.Scatter(
-                        x=df["t"],
+                        x=clock_times(df["t"], delta_t),
                         y=df[ph],
                         mode="lines+markers",
                         name=f"Phase {ph.upper()}",
@@ -1163,9 +1217,10 @@ def plot_bus_timeseries(
                 shown_in_legend.add((label, ph))
 
     name = _first(_rows_for(first.voltages, "id", bus_id), "name", bus_id)
-    fig.update_xaxes(title_text="Time step", row=n_rows, col=1)
+    _label_time_axis(fig, delta_t, row=n_rows, col=1)
     if t is not None and len(_time_steps(first, "voltages")) > 1:
-        fig.add_vline(x=t, line_dash="dot", line_color="gray")
+        marker_time = clock_times([t], delta_t)[0]
+        fig.add_vline(x=marker_time, line_dash="dot", line_color="gray")
     fig.update_layout(
         title=f"Bus {name}" + (" — runs compared" if comparing else ""),
         height=max(400, 180 * n_rows),
