@@ -290,15 +290,21 @@ def add_q_flow_constraints(m: CvxModel, linear: bool = True) -> None:
 def add_voltage_drop_constraints(m: CvxModel, linear: bool = True) -> None:
     """Add voltage drop constraints.
 
+    BranchFlow: v_j = v_i - sum_q 2*Re[S_ij^pq * (z_ij^pq)*] + |(Z_ij I_ij)^p|^2
+    LinDistFlow drops the |Z I|^2 term: v_j = v_i - 2*(r*P + x*Q)
+
+    ``p_flow``/``q_flow`` are sending-end flows (the losses are taken off at the
+    to bus), so |Z I|^2 (term2: self terms, term3: mutual terms) raises v_j.
+
     Regulator branches use ``v2_reg`` in place of the from-bus ``v2``.
     """
     z_p, z_q = _voltage_drop_matrices(m)
     v_drop = z_p @ m.p_flow + z_q @ m.q_flow
     if not linear:
-        v_drop = v_drop + _voltage_drop_term2(m)
+        v_drop = v_drop - _voltage_drop_term2(m)
         cross = _angle_terms(m, "v")
         if cross is not None:
-            v_drop = v_drop + cross
+            v_drop = v_drop - cross
     source = _source_voltage(m, for_current=False)
     add_constraint(
         m,
