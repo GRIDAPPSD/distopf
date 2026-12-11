@@ -1,9 +1,16 @@
+from __future__ import annotations
+
 from collections.abc import Collection
-import pyomo.environ as pe
+from typing import TYPE_CHECKING
+
 import cvxpy as cp
 import numpy as np
-from distopf import LinDistModel
 from distopf.matrix_models.base import LinDistBase
+
+# pyomo is only needed for type hints here, and takes seconds to import.
+if TYPE_CHECKING:
+    import pyomo.environ as pe  # type: ignore[import-untyped]
+    from distopf.matrix_models.lindist import LinDistModel
 
 
 def gradient_load_min(model: LinDistModel, *args, **kwargs) -> np.ndarray:

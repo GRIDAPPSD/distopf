@@ -1,13 +1,18 @@
+from __future__ import annotations
+
 from collections.abc import Callable
 from time import perf_counter
+from typing import TYPE_CHECKING
 
-import pyomo.environ as pe
-import cvxpy as cp
 import numpy as np
 from scipy.optimize import OptimizeResult, linprog
 from scipy.sparse import csr_array
-from distopf import LinDistModelCapMI
 from distopf.matrix_models.base import LinDistBase
+
+# cvxpy and pyomo are imported inside the solvers that use them: each takes
+# seconds to import and most users only need one of them.
+if TYPE_CHECKING:
+    from distopf.matrix_models.lindist_capacitor_mi import LinDistModelCapMI
 
 
 def cvxpy_solve(
@@ -28,6 +33,8 @@ def cvxpy_solve(
     result: scipy.optimize.OptimizeResult
 
     """
+    import cvxpy as cp
+
     m = model
     tic = perf_counter()
     solver = kwargs.get("solver", cp.CLARABEL)
@@ -81,6 +88,8 @@ def cvxpy_mi_solve(
     result: scipy.optimize.OptimizeResult
 
     """
+    import cvxpy as cp
+
     m = model
     tic = perf_counter()
     solver = kwargs.get("solver")
@@ -207,6 +216,8 @@ def pyomo_solve(
     obj_func: Callable,
     **kwargs,
 ) -> OptimizeResult:
+    import pyomo.environ as pe  # type: ignore[import-untyped]
+
     m = model
     tic = perf_counter()
     solver = kwargs.get("solver", "ipopt")
