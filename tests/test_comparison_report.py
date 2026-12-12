@@ -41,14 +41,14 @@ def test_comparison_table_lists_runs_and_differences(runs):
     base_p = runs["base"].system_totals().slack_p.mean()
     lighter_p = runs["load 0.9"].system_totals().slack_p.mean()
     expected = 100 * (lighter_p - base_p) / base_p
-    assert by_name["Slack P Δ vs baseline (%)"] == ["–", f"{expected:+.2f}%"]
-    assert by_name["Slack P Δ vs baseline (kW)"][1].startswith("-")
+    assert by_name["Substation P change vs baseline (%)"] == ["–", f"{expected:+.2f}%"]
+    assert by_name["Substation P change vs baseline (kW)"][1].startswith("-")
 
 
 def test_baseline_can_be_any_run(runs):
     header, rows = comparison_table(runs, "load 0.9")
     assert header == ["Metric", "base", "load 0.9 (baseline)"]
-    slack = {row[0]: row[1:] for row in rows}["Slack P Δ vs baseline (kW)"]
+    slack = {row[0]: row[1:] for row in rows}["Substation P change vs baseline (kW)"]
     assert slack[0].startswith("+") and slack[1] == "–"
     voltages = comparison_tabs(runs, "load 0.9")["Voltages"]()
     assert voltages[1].layout.title.text == "Voltage difference from load 0.9"
@@ -72,7 +72,7 @@ def test_comparison_tabs_overlay_runs(multi_step_runs):
     assert {tr.name for tr in voltages[0].data} == {"base", "load 0.9"}
     assert len(voltages[0].frames) == 0  # drawn at t=1
     flows = tabs["Power Flows"]()
-    assert flows[-1].layout.title.text == "base: power flow by branch"
+    assert flows[-1].layout.title.text == "base: P and Q on each branch"
     timeseries = tabs["Timeseries"]()[0]
     assert {tr.name for tr in timeseries.data} == {"base", "load 0.9"}
     batteries = tabs["Batteries"]()
@@ -86,7 +86,7 @@ def test_comparison_tabs_overlay_runs(multi_step_runs):
 
 def test_comparison_tabs_primary_sets_branch_chart(runs):
     flows = comparison_tabs(runs, "base", primary="load 0.9")["Power Flows"]()
-    assert flows[-1].layout.title.text == "load 0.9: power flow by branch"
+    assert flows[-1].layout.title.text == "load 0.9: P and Q on each branch"
 
 
 def test_plot_bus_timeseries_single_and_compared(runs):
@@ -104,7 +104,7 @@ def test_plot_system_timeseries_accepts_runs(multi_step_runs):
     fig = opf.plot_system_timeseries(multi_step_runs)
     assert {tr.name for tr in fig.data} == {"base", "load 0.9"}
     single = opf.plot_system_timeseries(multi_step_runs["base"])
-    assert any(tr.name == "Slack P" for tr in single.data)
+    assert any(tr.name == "Net Active Load" for tr in single.data)
 
 
 def test_comparison_report_html(runs, tmp_path):

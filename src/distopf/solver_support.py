@@ -99,6 +99,48 @@ CVXPY_SOLVER_SUPPORT: dict[str, set[str]] = {
 }
 
 
+# Display names for solvers, including the power flow solvers.
+SOLVER_NAMES = {
+    "ipopt": "IPOPT",
+    "mindtpy": "MindtPy",
+    "appsi_highs": "HiGHS (APPSI)",
+    "highs": "HiGHS",
+    "gurobi": "Gurobi",
+    "scip": "SCIP",
+    "glpk": "GLPK",
+    "cbc": "CBC",
+    "bonmin": "Bonmin",
+    "couenne": "Couenne",
+    "clarabel": "Clarabel",
+    "scs": "SCS",
+    "scipy": "SciPy",
+    "osqp": "OSQP",
+    "fbs": "FBS",
+    "opendss": "OpenDSS",
+}
+
+
+def solver_name(name: str) -> str:
+    """Proper name of a solver, e.g. ``ipopt`` -> ``IPOPT``; unknown names are kept."""
+    return SOLVER_NAMES.get(name.lower(), name)
+
+
+# Objectives written in the squared branch current ``l``, which only the
+# BranchFlow family of formulations has (LinDistFlow has no current variable).
+CURRENT_OBJECTIVES = ("loss_i2r",)
+
+
+def formulation_objectives(
+    wrapper: str, formulation: Optional[str]
+) -> dict[str, tuple[str, bool]]:
+    """``WRAPPER_OBJECTIVES[wrapper]`` without the objectives ``formulation``
+    cannot express; None means ``"lindist"``."""
+    objectives = WRAPPER_OBJECTIVES[wrapper]
+    if (formulation or "lindist") in _FORMULATION_KIND:
+        return objectives
+    return {k: v for k, v in objectives.items() if k not in CURRENT_OBJECTIVES}
+
+
 def problem_class(
     formulation: Optional[str],
     objective: Optional[str],
@@ -174,6 +216,9 @@ __all__ = [
     "WRAPPER_OBJECTIVES",
     "parse_target",
     "solvers_for",
+    "SOLVER_NAMES",
+    "formulation_objectives",
     "problem_class",
+    "solver_name",
     "solver_supports",
 ]

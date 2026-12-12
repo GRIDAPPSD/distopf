@@ -34,6 +34,7 @@ cim = [
 ]
 dashboard = [
     "dash>=4.5.2",
+    "psutil>=5.9",
 ]
 
 [build-system]

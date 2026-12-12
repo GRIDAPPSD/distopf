@@ -30,14 +30,14 @@ PHASE_COLUMNS = ("a", "b", "c", "s1", "s2")
 SOURCE_BUS_TYPES = ("SWING", "SWING_FREE", "IN")
 
 
-def _total_by_t(df: Optional[pd.DataFrame]) -> Optional[pd.Series]:
-    """Sum a wide result table over all rows and phase/value columns, per time step."""
+def _by_t_and_phase(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """Sum a wide result table over its rows, per time step: one column per phase."""
     if df is None or len(df) == 0:
         return None
     columns = [c for c in (*PHASE_COLUMNS, "value") if c in df.columns]
     if "t" not in df.columns:
         df = df.assign(t=0)
-    return df.groupby("t")[columns].sum().sum(axis=1)
+    return df.groupby("t")[columns].sum()
 
 
 @dataclass
@@ -197,6 +197,10 @@ class PowerFlowResult:
     enapp_runtime: Optional[float] = None
     enapp_parallel_used: Optional[bool] = None
 
+    # The OPF result whose setpoints this power flow evaluated (set by
+    # ``Case.run_pf(opf_result=...)``), so its solver data and tables are kept.
+    opf_result: Optional["PowerFlowResult"] = field(default=None, repr=False)
+
     # References (not included in repr for cleanliness)
     raw_result: Any = field(default=None, repr=False)
     model: Any = field(default=None, repr=False)
@@ -335,6 +339,10 @@ class PowerFlowResult:
             with open(output_dir / "solver.log", "w") as f:
                 f.write(self.log)
 
+        # 6. The OPF this power flow evaluated, with its own metrics and log
+        if self.opf_result is not None:
+            self.opf_result.save(output_dir / "opf_result")
+
     def summary(self) -> str:
         """Return a summary string of the results.
 
@@ -367,31 +375,26 @@ class PowerFlowResult:
 
         return "\n".join(lines)
 
-    def system_totals(self) -> pd.DataFrame:
-        """Total active and reactive power per time step, in p.u.
+    def system_totals_by_phase(self) -> dict[str, pd.DataFrame]:
+        """The quantities of ``system_totals()``, each as a table indexed by time
+        step ``t`` with a column per phase, in p.u.
 
-        Columns (only those with data are included):
-        ``slack_p``/``slack_q`` (power leaving the slack bus; needs ``case``),
-        ``load_p``/``load_q``, ``generation_p``/``generation_q``,
-        ``capacitor_q``, ``battery_p``/``battery_q`` (positive = discharging),
-        and ``loss_p``/``loss_q`` (all injections minus load; needs the slack).
-
-        Returns
-        -------
-        pd.DataFrame
-            Indexed by time step ``t``.
+        Keys are the ``system_totals()`` column names (``slack_p``, ``load_q``,
+        ``loss_p``, ...); only quantities with data are included.
         """
-        totals = {}
+        quantities: dict[str, pd.DataFrame] = {}
         if self.case is not None:
             bus_data = self.case.bus_data
             source_ids = bus_data.loc[bus_data.bus_type.isin(SOURCE_BUS_TYPES), "id"]
-            for col, flows in (
+            for name, flows in (
                 ("slack_p", self.active_power_flows),
                 ("slack_q", self.reactive_power_flows),
             ):
                 if flows is not None:
-                    totals[col] = _total_by_t(flows.loc[flows.fb.isin(source_ids)])
-        for col, df in (
+                    quantities[name] = _by_t_and_phase(
+                        flows.loc[flows.fb.isin(source_ids)]
+                    )
+        for name, df in (
             ("load_p", self.active_power_loads),
             ("load_q", self.reactive_power_loads),
             ("generation_p", self.active_power_generation),
@@ -400,19 +403,44 @@ class PowerFlowResult:
             ("battery_p", self.battery_active_power),
             ("battery_q", self.battery_reactive_power),
         ):
-            totals[col] = _total_by_t(df)
-        frame = pd.DataFrame({k: v for k, v in totals.items() if v is not None})
-        frame.index.name = "t"
+            quantities[name] = _by_t_and_phase(df)
+        quantities = {k: v for k, v in quantities.items() if v is not None}
 
         for part in ("p", "q"):
             slack, load = f"slack_{part}", f"load_{part}"
-            if slack in frame and load in frame:
+            if slack in quantities and load in quantities:
                 injections = [
-                    c for c in frame.columns if c.endswith(f"_{part}") and c != load
+                    v
+                    for k, v in quantities.items()
+                    if k.endswith(f"_{part}") and k != load
                 ]
-                frame[f"loss_{part}"] = frame[injections].fillna(0).sum(axis=1) - frame[
-                    load
-                ].fillna(0)
+                total_injection = injections[0]
+                for injection in injections[1:]:
+                    total_injection = total_injection.add(injection, fill_value=0)
+                quantities[f"loss_{part}"] = total_injection.sub(
+                    quantities[load], fill_value=0
+                )
+        return quantities
+
+    def system_totals(self) -> pd.DataFrame:
+        """Total active and reactive power per time step, in p.u.
+
+        Columns (only those with data are included):
+        ``slack_p``/``slack_q`` (power leaving the slack bus; needs ``case``),
+        ``load_p``/``load_q``, ``generation_p``/``generation_q``,
+        ``capacitor_q``, ``battery_p``/``battery_q`` (positive = discharging),
+        and ``loss_p``/``loss_q`` (all injections minus load; needs the slack).
+        See ``system_totals_by_phase`` for the same quantities per phase.
+
+        Returns
+        -------
+        pd.DataFrame
+            Indexed by time step ``t``.
+        """
+        frame = pd.DataFrame(
+            {k: v.sum(axis=1) for k, v in self.system_totals_by_phase().items()}
+        )
+        frame.index.name = "t"
         return frame
 
     # -------------------------------------------------------------------------
@@ -453,6 +481,15 @@ class PowerFlowResult:
 
         delta_t = self.case.delta_t if self.case is not None else None
         return plot_batteries(self.battery_active_power, self.soc, delta_t=delta_t)
+
+    def plot_regulator_taps(self):
+        """Heatmap of the regulator tap position chosen for each phase and time step."""
+        if self.reg_taps is None or len(self.reg_taps) == 0:
+            raise RuntimeError("No regulator tap results available.")
+        from distopf.plot import plot_regulator_taps
+
+        delta_t = self.case.delta_t if self.case is not None else None
+        return plot_regulator_taps(self.reg_taps, self.tap_ratios, delta_t=delta_t)
 
     def plot_schedules(self):
         """Plot time-series schedules from the associated case.
@@ -593,11 +630,15 @@ class PowerFlowResult:
             power_type=power_type.lower(),
         )
 
-    def plot_system_timeseries(self):
-        """Plot voltage envelope and substation power over time."""
+    def plot_system_timeseries(self, per_phase: bool = False):
+        """Plot voltage envelope and system totals over time, one panel each.
+
+        ``per_phase=True`` draws every power quantity per phase instead of in
+        total.
+        """
         from distopf.plot import plot_system_timeseries
 
-        return plot_system_timeseries(self)
+        return plot_system_timeseries(self, per_phase=per_phase)
 
     def plot_loads(self, t: Optional[int] = None):
         """Plot load active and reactive power at each bus."""

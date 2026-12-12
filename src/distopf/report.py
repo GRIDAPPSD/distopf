@@ -8,10 +8,12 @@ group. It needs no server, so it can be shared or archived next to
 from __future__ import annotations
 
 import html
+import re
 import webbrowser
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
@@ -22,6 +24,7 @@ from distopf.plot import (
     plot_voltage_vs_distance,
 )
 from distopf.results import PHASE_COLUMNS, PowerFlowResult
+from distopf.solver_support import solver_name
 from distopf.utils.results_comparison import compare_runs, split_by_network
 
 
@@ -39,23 +42,27 @@ def _network_figures(result: PowerFlowResult) -> list[go.Figure]:
     return [network]
 
 
-def _flow_profile_figures(result: PowerFlowResult) -> list[go.Figure]:
+def _flow_profile_figures(result: PowerFlowResult, t: int | None) -> list[go.Figure]:
     return [
         result.plot_line_flow_vs_distance(
             power_type=power_type,
             title=f"{power_type.capitalize()} Line Flow vs Distance from Source",
+            t=t,
         )
         for power_type in ("active", "reactive")
     ]
 
 
 def report_tabs(
-    result: PowerFlowResult,
+    result: PowerFlowResult, t: int | None = None
 ) -> dict[str, Callable[[], list[go.Figure]]]:
     """Return ``{tab title: build}`` for every plot group the result has data for.
 
     Each ``build()`` returns that tab's figures. Building is deferred so callers
     such as the Dash dashboard only pay for the tab being shown.
+
+    ``t`` fixes the time step of the voltage, power flow and generator plots.
+    With None, multi-step results get a plotly slider that animates the steps.
     """
     case = result.case
     has_voltages = _has_rows(result.voltages)
@@ -69,22 +76,24 @@ def report_tabs(
     if _is_multi_step(result.voltages):
         tabs["Timeseries"] = lambda: [result.plot_system_timeseries()]
     if has_voltages and case is not None:
-        tabs["Voltages"] = lambda: [result.plot_voltage_vs_distance()]
+        tabs["Voltages"] = lambda: [result.plot_voltage_vs_distance(t=t)]
     elif has_voltages:  # without a case there is no topology to measure distance
-        tabs["Voltages"] = lambda: [result.plot_voltages()]
+        tabs["Voltages"] = lambda: [result.plot_voltages(t=t)]
     if has_flows and case is not None:
         tabs["Power Flows"] = lambda: [
-            *_flow_profile_figures(result),
-            result.plot_power_flows(),
+            *_flow_profile_figures(result, t),
+            result.plot_power_flows(t=t),
         ]
     elif has_flows:
-        tabs["Power Flows"] = lambda: [result.plot_power_flows()]
+        tabs["Power Flows"] = lambda: [result.plot_power_flows(t=t)]
     if _has_rows(result.active_power_generation) and _has_rows(
         result.reactive_power_generation
     ):
-        tabs["Generators"] = lambda: [result.plot_gens()]
+        tabs["Generators"] = lambda: [result.plot_gens(t=t)]
     if _has_rows(result.battery_active_power) and _has_rows(result.soc):
         tabs["Batteries"] = lambda: [result.plot_batteries()]
+    if _has_rows(result.reg_taps):
+        tabs["Regulators"] = lambda: [result.plot_regulator_taps()]
     if case is not None and _has_rows(case.schedules):
         tabs["Schedules"] = lambda: [case.plot_schedules()]
     return tabs
@@ -96,6 +105,7 @@ def build_report_figures(result: PowerFlowResult) -> dict[str, list[go.Figure]]:
 
 
 def _voltage_range(v: pd.DataFrame | None) -> str:
+    """Lowest and highest voltage magnitude in p.u. (kV would mix voltage levels)."""
     if v is None or len(v) == 0:
         return "n/a"
     values = v[[c for c in PHASE_COLUMNS if c in v.columns]].astype(float)
@@ -109,6 +119,25 @@ def _case_label(result: PowerFlowResult) -> str | None:
     return result.case.name if result.case is not None else None
 
 
+def clock_label(step: int, delta_t: float) -> str:
+    """``HH:MM`` for a time step (hours may pass 24 on long runs)."""
+    minutes = round(step * delta_t * 60)
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def time_horizon(case) -> str:
+    """Clock times and resolution of a case's window, e.g. ``00:00 – 23:00, 1 h``."""
+    last_step = case.start_step + case.n_steps - 1
+    first = clock_label(case.start_step, case.delta_t)
+    last = clock_label(last_step, case.delta_t)
+    span = first if case.n_steps == 1 else f"{first} – {last}"
+    if case.delta_t < 1:
+        resolution = f"{round(case.delta_t * 60)} min"
+    else:
+        resolution = f"{case.delta_t:g} h"
+    return f"{span}, {resolution}"
+
+
 def _step_range(v: pd.DataFrame | None) -> str:
     """First and last time step of a result table, e.g. ``12 to 15``."""
     if v is None or "t" not in v.columns or len(v) == 0:
@@ -117,31 +146,246 @@ def _step_range(v: pd.DataFrame | None) -> str:
     return str(first) if first == last else f"{first} to {last}"
 
 
-def summary_rows(
-    result: PowerFlowResult, voltage_unit: str = "p.u."
-) -> list[tuple[str, str]]:
-    """Label/value pairs describing the run (solver, status, objective, ...).
-
-    Status is a dash for power flow runs, which have no solver status.
-    ``voltage_unit`` only labels the voltage range; pass a result whose
-    voltages are in that unit.
-    """
-    v = result.voltages
+def status_word(result: PowerFlowResult) -> str:
+    """ "converged" / "diverged" (power flow), "optimal" / the solver's
+    termination condition, e.g. "infeasible" (OPF)."""
     is_opf = result.result_type == "opf"
-    status = (result.termination_condition or result.solver_status) if is_opf else "–"
-    rows = [
-        ("Case", _case_label(result) or "n/a"),
-        ("Solver", result.solver),
-        ("Result type", result.result_type),
-        ("Converged", str(result.converged)),
-        ("Status", status),
-    ]
+    if result.converged:
+        return "optimal" if is_opf else "converged"
+    if is_opf:
+        return str(result.termination_condition or result.solver_status)
+    return "diverged"
+
+
+def _iterations(result: PowerFlowResult) -> int | None:
+    """Solver iterations: the stored count, else the one IPOPT prints in its log."""
+    if result.iterations is not None:
+        return result.iterations
+    match = re.search(r"Number of Iterations\.*:\s*(\d+)", result.log)
+    return int(match.group(1)) if match else None
+
+
+def solver_rows(
+    result: PowerFlowResult,
+    backend: str | None = None,
+    formulation: str | None = None,
+    objective_name: str | None = None,
+) -> list[tuple[str, str]]:
+    """Label/value pairs about the solve: solver, status, objective, time, ...
+
+    Status is "converged" or "diverged" for power flows and "optimal" (or the
+    termination condition, e.g. "infeasible") for OPF runs. ``backend``,
+    ``formulation`` and ``objective_name`` (e.g. "min losses") are shown when
+    given; the backend falls back to the one stored on the result.
+    """
+    rows = [("Solver", solver_name(result.solver))]
+    if backend or result.backend:
+        rows.append(("Backend", backend or str(result.backend)))
+    if formulation:
+        rows.append(("Formulation", formulation))
+    rows.append(("Status", status_word(result)))
     if result.objective_value is not None:
-        rows.append(("Objective", f"{result.objective_value:.6g}"))
+        label = f"Objective ({objective_name})" if objective_name else "Objective"
+        rows.append((label, f"{result.objective_value:.6g}"))
     if result.solve_time is not None:
         rows.append(("Solve time", f"{result.solve_time:.3f} s"))
-    rows.append(("Step range", _step_range(v)))
-    rows.append((f"Voltage range ({voltage_unit})", _voltage_range(v)))
+    iterations = _iterations(result)
+    if iterations is not None:
+        rows.append(("Iterations", str(iterations)))
+    return rows
+
+
+def _power_units(case, per_unit: bool) -> tuple[float, dict[str, str]]:
+    """``(scale from p.u., unit names)``: kW/kvar/kVA/kWh with one ``s_base``."""
+    s_base = None if per_unit else case_s_base(case)
+    if s_base is None:
+        return 1.0, {"p": "p.u.", "q": "p.u.", "s": "p.u.", "e": "p.u.·h"}
+    return s_base / 1e3, {"p": "kW", "q": "kvar", "s": "kVA", "e": "kWh"}
+
+
+def _clean(value: float, decimals: int) -> float:
+    """Round and turn -0.0 into 0.0, so noise does not print as ``-0.00``."""
+    return round(float(value), decimals) + 0.0
+
+
+def _loss_and_peak_rows(
+    result: PowerFlowResult, per_unit: bool
+) -> list[tuple[str, str]]:
+    """Total energy losses, their share of the load energy, and the substation peak."""
+    case = result.case
+    if case is None:
+        return []
+    totals = result.system_totals()
+    scale, units = _power_units(case, per_unit)
+    rows: list[tuple[str, str]] = []
+    if "loss_p" in totals and "load_p" in totals:
+        load_energy = totals["load_p"].sum()
+        loss_energy = totals["loss_p"].sum()
+        text = f"{_clean(loss_energy * case.delta_t * scale, 1):,.1f} {units['e']}"
+        if load_energy:
+            percent = _clean(100 * loss_energy / load_energy, 2)
+            text += f" ({percent:.2f} % of load energy)"
+        rows.append(("Total losses", text))
+    if "slack_p" in totals:
+        peak_step = totals["slack_p"].idxmax()
+        peak = f"{totals['slack_p'].max() * scale:,.1f} {units['p']}"
+        rows.append(
+            (
+                "Peak substation demand",
+                f"{peak} at {clock_label(peak_step, case.delta_t)}",
+            )
+        )
+    return rows
+
+
+def _soc_row(result: PowerFlowResult) -> list[tuple[str, str]]:
+    """Mean battery state of charge at the first and last step."""
+    soc = result.soc
+    if soc is None or len(soc) == 0:
+        return []
+    by_step = soc.groupby("t")["value"].mean() * 100
+    return [
+        (
+            "Battery SOC (start → end)",
+            f"{by_step.iloc[0]:.0f} % → {by_step.iloc[-1]:.0f} %",
+        )
+    ]
+
+
+def run_rows(result: PowerFlowResult, per_unit: bool = False) -> list[tuple[str, str]]:
+    """Label/value pairs describing what the run covers and produced: time
+    horizon, voltage range (always p.u.), energy losses, substation peak and
+    battery state of charge. Powers are in kW/kvar unless ``per_unit``."""
+    if result.case is not None:
+        horizon = ("Time horizon", time_horizon(result.case))
+    else:
+        horizon = ("Step range", _step_range(result.voltages))
+    return [
+        horizon,
+        ("Voltage range (p.u.)", _voltage_range(result.voltages)),
+        *_loss_and_peak_rows(result, per_unit),
+        *_soc_row(result),
+    ]
+
+
+def voltage_violations(result: PowerFlowResult) -> int | None:
+    """Number of bus-phase-time voltages outside the case's ``v_min``/``v_max``.
+
+    None without a case or voltages. The voltage table holds magnitudes, so the
+    values compare directly with the limits.
+    """
+    v, case = result.voltages, result.case
+    if v is None or case is None or not {"v_min", "v_max"} <= set(case.bus_data):
+        return None
+    limits = case.bus_data.set_index("id")
+    phases = [c for c in PHASE_COLUMNS if c in v.columns]
+    values = v[phases].astype(float).to_numpy()
+    low = v["id"].map(limits["v_min"]).to_numpy(dtype=float)[:, None]
+    high = v["id"].map(limits["v_max"]).to_numpy(dtype=float)[:, None]
+    tolerance = 1e-6
+    return int(np.sum((values < low - tolerance) | (values > high + tolerance)))
+
+
+def loss_percent(result: PowerFlowResult) -> float | None:
+    """Real power losses as a percentage of load energy, None without the data."""
+    totals = result.system_totals()
+    if "loss_p" in totals and "load_p" in totals and totals["load_p"].sum():
+        return _clean(100 * totals["loss_p"].sum() / totals["load_p"].sum(), 2)
+    return None
+
+
+def key_results(result: PowerFlowResult) -> list[tuple[str, str]]:
+    """Headline numbers as ``(label, value)``; unavailable ones are left out."""
+    cards = [("Status", status_word(result))]
+    if result.objective_value is not None:
+        cards.append(("Objective", f"{result.objective_value:.6g}"))
+    if result.voltages is not None and len(result.voltages):
+        cards.append(("Voltage range (p.u.)", _voltage_range(result.voltages)))
+    percent = loss_percent(result)
+    if percent is not None:
+        cards.append(("Losses (% of load energy)", f"{percent:.2f} %"))
+    violations = voltage_violations(result)
+    if violations is not None:
+        cards.append(("Voltage violations", str(violations)))
+    return cards
+
+
+def summary_rows(result: PowerFlowResult) -> list[tuple[str, str]]:
+    """Case name, ``solver_rows`` and ``run_rows`` in one list."""
+    return [
+        ("Case", _case_label(result) or "n/a"),
+        *solver_rows(result),
+        *run_rows(result),
+    ]
+
+
+def case_one_line(case) -> str:
+    """One-line case description, e.g.
+    ``ieee123 · 130 buses · 129 branches (118 line, 6 switch, 5 xfmr) · 5 reg``."""
+    kinds = {"transformer": "xfmr"}
+    branch_types = case.branch_data["type"].value_counts()
+    detail = ", ".join(
+        f"{n} {kinds.get(kind, kind)}" for kind, n in branch_types.items()
+    )
+    parts = [
+        case.name or "case",
+        f"{len(case.bus_data)} buses",
+        f"{len(case.branch_data)} branches" + (f" ({detail})" if detail else ""),
+    ]
+    for count, label in (
+        (len(case.reg_data), "reg"),
+        (len(case.cap_data), "cap"),
+        (len(case.gen_data), "gen"),
+        (len(case.bat_data), "batt"),
+    ):
+        if count:
+            parts.append(f"{count} {label}")
+    return " · ".join(parts)
+
+
+def case_summary_rows(case, per_unit: bool = False) -> list[tuple[str, str]]:
+    """Label/value pairs describing a case before it is solved: device counts
+    and nominal totals (kW/kvar/kVA/kWh when the case has one ``s_base``,
+    otherwise p.u.; ``per_unit=True`` forces p.u.).
+
+    Loads are the case's nominal values, before schedules and multipliers.
+    """
+    scale, units = _power_units(case, per_unit)
+
+    def total(df, columns: list[str]) -> float:
+        present = [c for c in columns if c in df.columns]
+        return float(df[present].astype(float).sum().sum() * scale)
+
+    branch_types = case.branch_data["type"].value_counts()
+    branches = ", ".join(f"{n} {kind}" for kind, n in branch_types.items())
+    rows = [
+        ("Case", case.name or "n/a"),
+        ("Buses", str(len(case.bus_data))),
+        ("Branches", f"{len(case.branch_data)} ({branches})" if branches else "0"),
+        ("Regulators", str(len(case.reg_data))),
+        ("Capacitors", str(len(case.cap_data))),
+        ("Generators", str(len(case.gen_data))),
+        ("Batteries", str(len(case.bat_data))),
+        (
+            f"Nominal load P ({units['p']})",
+            f"{total(case.bus_data, ['pl_a', 'pl_b', 'pl_c']):,.1f}",
+        ),
+        (
+            f"Nominal load Q ({units['q']})",
+            f"{total(case.bus_data, ['ql_a', 'ql_b', 'ql_c']):,.1f}",
+        ),
+    ]
+    if len(case.gen_data):
+        rating = total(case.gen_data, ["s_a_max", "s_b_max", "s_c_max"])
+        rows.append((f"Generator rating ({units['s']})", f"{rating:,.1f}"))
+    if len(case.cap_data):
+        capacitors = total(case.cap_data, ["q_a", "q_b", "q_c"])
+        rows.append((f"Capacitor Q ({units['q']})", f"{capacitors:,.1f}"))
+    if len(case.bat_data):
+        power = float(case.bat_data["s_max"].astype(float).sum() * scale)
+        energy = float(case.bat_data["energy_capacity"].astype(float).sum() * scale)
+        rows.append((f"Battery power rating ({units['s']})", f"{power:,.1f}"))
+        rows.append((f"Battery energy capacity ({units['e']})", f"{energy:,.1f}"))
     return rows
 
 
@@ -154,17 +398,21 @@ def _summary_table(result: PowerFlowResult) -> str:
 
 
 class TotalsTable(NamedTuple):
-    """Formatted system totals: ``rows`` are ``[label, unit, *values]``."""
+    """Formatted system totals: ``rows`` are ``[label, unit, *values]``.
+
+    ``muted`` holds the indices of rows that are zero throughout.
+    """
 
     caption: str
     header: list[str]
     rows: list[list[str]]
+    muted: tuple[int, ...] = ()
 
 
 # Display order and labels for PowerFlowResult.system_totals() columns.
 _TOTAL_LABELS = {
-    "slack_p": "Slack bus P",
-    "slack_q": "Slack bus Q",
+    "slack_p": "Net Active Load",
+    "slack_q": "Net Reactive Load",
     "load_p": "Load P",
     "load_q": "Load Q",
     "generation_p": "Generation P",
@@ -191,22 +439,23 @@ def case_s_base(case) -> float | None:
 def totals_table(result: PowerFlowResult, per_unit: bool = False) -> TotalsTable | None:
     """System totals in kW/kvar when the case has one s_base, otherwise p.u.
 
-    ``per_unit=True`` forces p.u.
+    ``per_unit=True`` forces p.u. ``result`` must be in p.u.; it is scaled here.
+    A row switches to MW/MWh when its values are large.
 
     Single-step results get one ``Value`` column; multi-step results get
-    ``Min``/``Mean``/``Max`` over time steps. Returns None without totals.
+    ``Min``/``Mean``/``Max`` over time steps. An ``Energy`` column (the total
+    over the horizon, e.g. kWh) is added when the case has a time resolution.
+    Returns None without totals.
     """
     totals = result.system_totals()
     if totals.empty:
         return None
     s_base = None if per_unit else case_s_base(result.case)
+    scale, units = _power_units(result.case, per_unit)
+    delta_t = result.case.delta_t if result.case is not None else None
     if s_base is not None:
-        scale, decimals, number_format = s_base / 1e3, 1, "{:,.1f}"
-        units = {"p": "kW", "q": "kvar"}
         caption = f"System totals (s_base = {s_base / 1e3:,.0f} kVA)"
     else:
-        scale, decimals, number_format = 1.0, 4, "{:.4f}"
-        units = {"p": "p.u.", "q": "p.u."}
         caption = "System totals (p.u.)"
         if not per_unit:
             caption = "System totals (p.u.; no single s_base in case data)"
@@ -216,18 +465,32 @@ def totals_table(result: PowerFlowResult, per_unit: bool = False) -> TotalsTable
     else:
         stats = {"Min": totals.min(), "Mean": totals.mean(), "Max": totals.max()}
 
-    rows = []
+    rows, muted = [], []
     for column, label in _TOTAL_LABELS.items():
         if column not in totals.columns:
             continue
-        unit = units[column.rsplit("_", 1)[1]]
+        part = column.rsplit("_", 1)[1]
+        powers = [stat[column] * scale for stat in stats.values()]
+        energy = totals[column].sum() * delta_t * scale if delta_t else None
+        large = s_base is not None and (
+            max(abs(p) for p in powers) >= 1e4
+            or (energy is not None and abs(energy) >= 1e5)
+        )
+        shift = 1e-3 if large else 1.0
+        power_unit = ("M" + units[part][1:]) if large else units[part]
+        energy_unit = f"{power_unit}h" if s_base is not None else units["e"]
+        decimals = 4 if s_base is None else (2 if large else 1)
         # Adding 0.0 after rounding turns -0.0 into 0.0.
-        values = [
-            number_format.format(round(stat[column] * scale, decimals) + 0.0)
-            for stat in stats.values()
-        ]
-        rows.append([label, unit, *values])
-    return TotalsTable(caption, ["Quantity", "Unit", *stats], rows)
+        cells = [f"{round(p * shift, decimals) + 0.0:,.{decimals}f}" for p in powers]
+        if delta_t:
+            cells.append(
+                f"{round(energy * shift, decimals) + 0.0:,.{decimals}f} {energy_unit}"
+            )
+        if all(abs(p) < 1e-9 for p in powers):
+            muted.append(len(rows))
+        rows.append([label, power_unit, *cells])
+    header = ["Quantity", "Unit", *stats, *(["Energy"] if delta_t else [])]
+    return TotalsTable(caption, header, rows, tuple(muted))
 
 
 # ---------------------------------------------------------------------------
@@ -276,13 +539,13 @@ def _difference_rows(
         percent = diffs[f"slack_{part}_delta_pct"]
         rows.append(
             [
-                f"Slack {part.upper()} Δ vs baseline ({units[part]})",
+                f"Substation {part.upper()} change vs baseline ({units[part]})",
                 *[_format_number(v, "+,.2f") for v in delta],
             ]
         )
         rows.append(
             [
-                f"Slack {part.upper()} Δ vs baseline (%)",
+                f"Substation {part.upper()} change vs baseline (%)",
                 *["–" if pd.isna(v) else f"{v:+.2f}%" for v in percent],
             ]
         )
@@ -342,8 +605,8 @@ def _flow_comparison(
         )
         for power_type in ("active", "reactive")
     ]
-    branch_flows = same[primary].plot_power_flows()
-    branch_flows.update_layout(title=f"{primary}: power flow by branch")
+    branch_flows = same[primary].plot_power_flows(t=t)
+    branch_flows.update_layout(title=f"{primary}: P and Q on each branch")
     return [*figures, branch_flows]
 
 
@@ -392,19 +655,19 @@ def comparison_tabs(
         elif name == "Schedules":
             tabs[name] = report_tabs(runs[primary]).get(name, lambda: [])
         else:
-            tabs[name] = _per_run_builder(name, runs)
+            tabs[name] = _per_run_builder(name, runs, t)
     return tabs
 
 
 def _per_run_builder(
-    tab: str, runs: dict[str, PowerFlowResult]
+    tab: str, runs: dict[str, PowerFlowResult], t: int | None
 ) -> Callable[[], list[go.Figure]]:
     """Builder showing each run's own figures for ``tab``, titled by label."""
 
     def build() -> list[go.Figure]:
         figures = []
         for label, result in runs.items():
-            builder = report_tabs(result).get(tab)
+            builder = report_tabs(result, t).get(tab)
             if builder is not None:
                 figures += _titled(builder(), label, tab)
         return figures
@@ -647,6 +910,9 @@ __all__ = [
     "comparison_tabs",
     "render_report_html",
     "report_tabs",
+    "case_summary_rows",
+    "run_rows",
+    "solver_rows",
     "summary_rows",
     "totals_table",
     "write_report",

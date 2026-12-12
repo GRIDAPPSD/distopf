@@ -1027,6 +1027,26 @@ class FBS:
             out[label] = pd.concat(frames, ignore_index=True)
         return out
 
+    def _capacitor_power(self, volts: np.ndarray) -> Optional[pd.DataFrame]:
+        """Reactive power injected by each capacitor, ``q * |V|^2`` per phase.
+
+        Uses the switched-on capacitor power of each step. Phases a capacitor does
+        not have are NaN, as in the OPF result. None when the case has no capacitors.
+        """
+        if not self._cap_nodes.size:
+            return None
+        order = np.argsort(self.node_ids[self._cap_nodes], kind="stable")
+        nodes = self._cap_nodes[order]
+        power = self._cap_t[:, order] * np.abs(volts[:, nodes, :]) ** 2
+        has_phase = (self._cap[order] != 0)[None]
+        n_steps = len(self.times)
+        lead = {
+            "id": np.tile(self.node_ids[nodes], n_steps),
+            "name": np.tile(self._names[nodes], n_steps),
+            "t": np.repeat(np.asarray(self.times, dtype=np.int64), len(nodes)),
+        }
+        return _table(lead, np.where(has_phase, power, np.nan))
+
     def _branch_nodes(self) -> tuple[np.ndarray, np.ndarray]:
         nodes = np.arange(1, len(self.node_ids))
         nodes = nodes[np.argsort(self.node_ids[nodes], kind="stable")]
@@ -1110,6 +1130,7 @@ class FBS:
             reactive_power_generation=frames["reactive_power_generation"],
             active_power_loads=frames["active_power_loads"],
             reactive_power_loads=frames["reactive_power_loads"],
+            capacitor_reactive_power=self._capacitor_power(volts),
             converged=all(s["converged"] for s in steps),
             iterations=sum(s["iterations"] for s in steps),
             solve_time=sum(s["solve_time"] for s in steps),

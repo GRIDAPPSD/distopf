@@ -1,4 +1,4 @@
-"""Per-unit to physical units (kV, kW, kVAr) for the dashboard's result tabs.
+"""Per-unit to physical units (kV, kW, kvar) for the dashboard's result tabs.
 
 The plotting code works in per-unit. To show physical units the dashboard
 scales a copy of the result tables, then relabels the "(p.u.)" axis titles of
@@ -21,7 +21,7 @@ PER_UNIT = "pu"
 PHYSICAL = "physical"
 UNIT_OPTIONS = [
     {"label": "p.u.", "value": PER_UNIT},
-    {"label": "kV · kW · kVAr", "value": PHYSICAL},
+    {"label": "kV · kW · kvar", "value": PHYSICAL},
 ]
 
 _POWER_TABLES = (
@@ -58,7 +58,7 @@ def _scale_phases(table: Optional[pd.DataFrame], factor) -> Optional[pd.DataFram
 
 
 def to_physical_units(result: PowerFlowResult) -> PowerFlowResult:
-    """Copy of ``result`` with voltages in kV (line to neutral) and power in kW/kVAr.
+    """Copy of ``result`` with voltages in kV (line to neutral) and power in kW/kvar.
 
     Raises ``ValueError`` when the case has no single ``s_base`` (see
     ``can_show_physical``).
@@ -81,7 +81,7 @@ def _unit_for(text: str) -> str:
     if re.search(r"voltage|\bΔ?V\b", text, re.IGNORECASE):
         return "kV"
     if re.search(r"reactive|\bQ\b", text, re.IGNORECASE):
-        return "kVAr"
+        return "kvar"
     if re.search(r"apparent|\bS\b", text):
         return "kVA"
     return "kW"
@@ -90,14 +90,12 @@ def _unit_for(text: str) -> str:
 def _relabel(text: str) -> str:
     if not _PU_LABEL.search(text):
         return text
-    if text.strip() == "Power (p.u.)":  # system totals mix P and Q
-        return "Power (kW, kVAr)"
     return _PU_LABEL.sub(f"({_unit_for(text)})", text)
 
 
 def relabel_units(fig: go.Figure) -> go.Figure:
     """Replace "(p.u.)" in axis titles, subplot titles and legend names with kV,
-    kW or kVAr, judging from the quantity's name."""
+    kW or kvar, judging from the quantity's name."""
     for axis in [*fig.select_xaxes(), *fig.select_yaxes()]:
         if axis.title.text:
             axis.title.text = _relabel(axis.title.text)

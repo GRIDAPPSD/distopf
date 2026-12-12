@@ -898,20 +898,88 @@ def plot_batteries(
         y="value",
         facet_row="variable",
         color="name",
-        labels={"name": "Bus Name"},
+        labels={"name": "Battery"},
     )
     for trace in fig.data:
         if trace.yaxis == "y2":  # Top row uses y2 axis
             trace.update(line_shape="hv")
-    fig.for_each_annotation(lambda a: a.update(text=""))
+    panel_titles = {
+        "power": "Battery Active Power (discharging +)",
+        "soc": "Battery SOC",
+    }
+    fig.for_each_annotation(
+        lambda a: a.update(text=panel_titles.get(a.text.split("=")[-1], ""))
+    )
     fig.update_layout(
-        yaxis2_title="Discharging Power (p.u.)",
-        yaxis_title="SOC (%)",
+        yaxis2_title="Active power (p.u.)",
+        yaxis_title="State of charge (%)",
         yaxis=dict(matches=None),  # Make bottom y-axis independent
         yaxis2=dict(matches=None),  # Make top y-axis independent
     )
     _label_time_axis(fig, delta_t)
+    fig.update_xaxes(title_text=None, row=2, col=1)  # only the bottom panel is titled
 
+    return fig
+
+
+def _regulator_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """One row per (regulator, phase, t): ``frame``'s a/b/c columns stacked."""
+    phases = [ph for ph in ("a", "b", "c") if ph in frame.columns]
+    stacked = frame.melt(
+        id_vars=["from_name", "to_name", "t"],
+        value_vars=phases,
+        var_name="phase",
+        value_name="value",
+    ).dropna(subset=["value"])
+    stacked["regulator"] = (
+        stacked.from_name.astype(str) + "→" + stacked.to_name.astype(str)
+    )
+    return stacked.set_index(["regulator", "phase", "t"])
+
+
+def plot_regulator_taps(
+    reg_taps: pd.DataFrame,
+    tap_ratios: Optional[pd.DataFrame] = None,
+    delta_t: Optional[float] = None,
+) -> go.Figure:
+    """Heatmap of regulator tap positions: one row per regulator phase, one column
+    per time step. Red is a boosting tap (positive), blue a bucking tap; hover
+    shows the voltage ratio when ``tap_ratios`` is given."""
+    taps = _regulator_rows(reg_taps)["value"].unstack("t")
+    rows = [f"{regulator} · {phase}" for regulator, phase in taps.index]
+    steps = taps.columns
+    if delta_t is None:
+        columns = [str(step) for step in steps]
+    else:
+        columns = list(pd.Series(clock_times(steps, delta_t)).dt.strftime("%H:%M"))
+    ratios = None
+    if tap_ratios is not None:
+        ratios = _regulator_rows(tap_ratios)["value"].unstack("t").reindex(taps.index)
+    limit = max(float(np.abs(taps.to_numpy()).max()), 1.0)
+    fig = go.Figure(
+        go.Heatmap(
+            z=taps.to_numpy(),
+            x=columns,
+            y=rows,
+            customdata=None if ratios is None else ratios.to_numpy(),
+            text=taps.to_numpy().round().astype(int).astype(str),
+            texttemplate="%{text}",
+            hovertemplate="%{y}<br>%{x}<br>Tap %{z:+.0f}"
+            + ("" if ratios is None else "<br>Ratio %{customdata:.4f}")
+            + "<extra></extra>",
+            colorscale="RdBu_r",
+            zmin=-limit,
+            zmax=limit,
+            colorbar=dict(title="Tap"),
+        )
+    )
+    fig.update_layout(
+        title="Regulator tap positions",
+        xaxis=dict(
+            type="category", title="Time step" if delta_t is None else "Time of day"
+        ),
+        yaxis=dict(autorange="reversed", type="category"),
+    )
     return fig
 
 
@@ -937,20 +1005,26 @@ def _as_runs(
 
 def plot_system_timeseries(
     data: PowerFlowResult | dict[str, PowerFlowResult],
+    per_phase: bool = False,
 ) -> go.Figure:
     """Plot system-wide quantities over time.
 
-    One result: per-phase minimum and maximum bus voltage, and every system
-    total from ``PowerFlowResult.system_totals()`` (slack bus, load,
-    generation, capacitor, battery and loss power).
+    One result: one panel for the maximum and one for the minimum bus voltage
+    (a line per phase), then a panel for every system total from
+    ``PowerFlowResult.system_totals()`` (net load at the slack bus, load,
+    generation, capacitor, battery and loss power), each as active and
+    reactive power.
 
     ``{label: result}`` with several runs: maximum and minimum voltage and
-    slack bus P and Q, one line per run.
+    net active and reactive load, one line per run.
 
     Parameters
     ----------
     data : PowerFlowResult or dict of str to PowerFlowResult
         Results with a ``t`` column in their voltage tables.
+    per_phase : bool
+        Draw every power panel (net load, load, generation, ...) per phase
+        instead of in total. Only applies to a single result.
 
     Returns
     -------
@@ -962,59 +1036,107 @@ def plot_system_timeseries(
             raise RuntimeError("Time-indexed voltage results are required.")
     if len(runs) > 1:
         return _system_timeseries_comparison(runs)
-    return _system_timeseries_single(next(iter(runs.values())))
+    return _system_timeseries_single(next(iter(runs.values())), per_phase)
 
 
-def _system_timeseries_single(result: PowerFlowResult) -> go.Figure:
+_QUANTITY_LABELS = {
+    "load": "Load",
+    "generation": "Generation",
+    "capacitor": "Capacitor",
+    "battery": "Battery",
+    "loss": "Loss",
+}
+_PART_LABELS = {"p": "Active Power", "q": "Reactive Power"}
+_POWER_AXIS_TITLES = {"p": "Active power (p.u.)", "q": "Reactive power (p.u.)"}
+
+
+def _power_name(quantity: str, part: str) -> str:
+    """Panel name of a system total, e.g. ``Net Active Load`` or
+    ``Generation Reactive Power`` (``part`` is "p" or "q")."""
+    if quantity == "slack":  # power leaving the slack bus = the net load it serves
+        return f"Net {_PART_LABELS[part].split()[0]} Load"
+    label = _QUANTITY_LABELS.get(quantity, quantity.capitalize())
+    return f"{label} {_PART_LABELS[part]}"
+
+
+def _system_timeseries_single(
+    result: PowerFlowResult, per_phase: bool = False
+) -> go.Figure:
+    """One panel per metric: max and min voltage (a line per phase), then each
+    system total with its active (left) and reactive (right) power. With
+    ``per_phase`` the power panels get a line per phase instead of the total."""
     v = _remove_empty_triplex_phases(result.voltages)
     phases = [ph for ph in _PHASE_ORDER if ph in v.columns]
-
-    totals = result.system_totals()
-    n_rows = 2 if len(totals.columns) > 0 else 1
-    fig = make_subplots(
-        rows=n_rows,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.08,
-        subplot_titles=["Voltage envelope", "System totals"][:n_rows],
-    )
-
+    quantities = result.system_totals_by_phase()
     delta_t = _case_delta_t(result)
     by_t = v.groupby("t")[phases]
+
+    # (row, column) -> (title, y-axis title, {trace name: (phase or None, series)})
+    Series = dict[str, tuple[Optional[str], pd.Series]]
+    panels: dict[tuple[int, int], tuple[str, str, Series]] = {}
+    for col, stat in enumerate(("max", "min"), start=1):
+        voltages = {ph.upper(): (ph, getattr(by_t, stat)()[ph]) for ph in phases}
+        panels[(1, col)] = (f"{stat.capitalize()} voltage", "Voltage (p.u.)", voltages)
+    names = list(dict.fromkeys(k.rsplit("_", 1)[0] for k in quantities))
+    for row, quantity in enumerate(names, start=2):
+        for col, part in enumerate("pq", start=1):
+            by_phase = quantities.get(f"{quantity}_{part}")
+            if by_phase is None:
+                continue
+            name = _power_name(quantity, part)
+            lines: Series = {name: (None, by_phase.sum(axis=1))}
+            if per_phase and any(ph in by_phase for ph in phases):
+                lines = {
+                    f"{name} {ph.upper()}": (ph, by_phase[ph])
+                    for ph in phases
+                    if ph in by_phase
+                }
+            panels[(row, col)] = (name, _POWER_AXIS_TITLES[part], lines)
+
+    n_rows = max(row for row, _ in panels)
+    fig = make_subplots(
+        rows=n_rows,
+        cols=2,
+        shared_yaxes="rows",  # active and reactive (max and min) share one scale
+        vertical_spacing=0.4 / n_rows,
+        subplot_titles=[
+            panels[(row, col)][0] if (row, col) in panels else ""
+            for row in range(1, n_rows + 1)
+            for col in (1, 2)
+        ],
+    )
     colors = px.colors.qualitative.Plotly
-    for i, ph in enumerate(phases):
-        for stat, dash in (("max", "solid"), ("min", "dash")):
-            series = getattr(by_t, stat)()[ph]
+    for (row, col), (_, y_title, lines) in panels.items():
+        for name, (phase, values) in lines.items():
             fig.add_trace(
                 go.Scatter(
-                    x=clock_times(series.index, delta_t),
-                    y=series.to_numpy(),
+                    x=clock_times(values.index, delta_t),
+                    y=values.to_numpy(),
                     mode="lines+markers",
-                    name=f"V {stat} {ph.upper()}",
-                    line=dict(color=colors[i % len(colors)], dash=dash),
+                    name=name,
+                    # Phase lines share a legend entry: hide A everywhere at once.
+                    legendgroup=phase.upper() if phase else None,
+                    showlegend=row == 1 and col == 1,
+                    line=dict(
+                        color=colors[phases.index(phase) % 10] if phase else colors[0]
+                    ),
                 ),
-                row=1,
-                col=1,
+                row=row,
+                col=col,
             )
-    fig.update_yaxes(title_text="Voltage (p.u.)", row=1, col=1)
+        if col == 2 and (row, 1) in panels:
+            continue  # shares the left panel's axis, so it needs no title of its own
+        fig.update_yaxes(title_text=y_title, row=row, col=col)
 
-    if n_rows == 2:
-        for column in totals.columns:
-            quantity, part = column.rsplit("_", 1)
-            fig.add_trace(
-                go.Scatter(
-                    x=clock_times(totals.index, delta_t),
-                    y=totals[column].to_numpy(),
-                    mode="lines+markers",
-                    name=f"{quantity.capitalize()} {part.upper()}",
-                    line=dict(dash="solid" if part == "p" else "dot"),
-                ),
-                row=2,
-                col=1,
-            )
-        fig.update_yaxes(title_text="Power (p.u.)", row=2, col=1)
-
-    _label_time_axis(fig, delta_t, row=n_rows, col=1)
+    _label_time_axis(fig, delta_t)  # time format on every panel, title below
+    for row in range(1, n_rows + 1):
+        for col in (1, 2):
+            if (row, col) not in panels:  # e.g. no reactive-only P panel
+                fig.update_xaxes(visible=False, row=row, col=col)
+                fig.update_yaxes(visible=False, row=row, col=col)
+            elif (row + 1, col) in panels:
+                fig.update_xaxes(title_text=None, row=row, col=col)
+    fig.update_layout(height=max(420, 230 * n_rows))
     return fig
 
 
@@ -1022,8 +1144,8 @@ def _system_timeseries_comparison(runs: dict[str, PowerFlowResult]) -> go.Figure
     titles = [
         "Max voltage (p.u.)",
         "Min voltage (p.u.)",
-        "Slack bus P (p.u.)",
-        "Slack bus Q (p.u.)",
+        f"{_power_name('slack', 'p')} (p.u.)",
+        f"{_power_name('slack', 'q')} (p.u.)",
     ]
     fig = make_subplots(
         rows=4, cols=1, shared_xaxes=True, subplot_titles=titles, vertical_spacing=0.06
@@ -1134,17 +1256,22 @@ def plot_bus_timeseries(
         _rows_for(first.active_power_flows, "tb", bus_id), "from_name", "parent"
     )
     titles = {
-        "voltage": "Voltage (p.u.)",
-        "p_flow": f"P flow from {from_name} (p.u.)",
-        "q_flow": f"Q flow from {from_name} (p.u.)",
-        "p_load": "Load P (p.u.)",
-        "q_load": "Load Q (p.u.)",
-        "p_gen": "Generator P (p.u.)",
-        "q_gen": "Generator Q (p.u.)",
-        "p_bat": "Battery P (p.u.)",
-        "q_cap": "Capacitor Q (p.u.)",
-        "soc": "Battery SOC (%)",
+        "voltage": "Voltage",
+        "p_flow": f"Active power flow from {from_name}",
+        "q_flow": f"Reactive power flow from {from_name}",
+        "p_load": "Load Active Power",
+        "q_load": "Load Reactive Power",
+        "p_gen": "Generator Active Power",
+        "q_gen": "Generator Reactive Power",
+        "p_bat": "Battery Active Power",
+        "q_cap": "Capacitor Reactive Power",
+        "soc": "Battery SOC",
     }
+    axis_titles = {
+        key: "Reactive power (p.u.)" if key.startswith("q_") else "Active power (p.u.)"
+        for key in titles
+    }
+    axis_titles |= {"voltage": "Voltage (p.u.)", "soc": "State of charge (%)"}
     sections = {label: _bus_sections(result, bus_id) for label, result in runs.items()}
     socs = {
         label: _rows_for(result.soc, "id", bus_id) for label, result in runs.items()
@@ -1162,15 +1289,38 @@ def plot_bus_timeseries(
         fig.update_layout(xaxis_visible=False, yaxis_visible=False)
         return fig
 
+    # Comparing runs: a column per phase, so each panel holds one line per run.
+    used = {
+        ph
+        for by_key in sections.values()
+        for df in by_key.values()
+        for ph in _nonzero_phases(df)
+    }
+    phase_columns = [ph for ph in _PHASE_COLORS if ph in used] if comparing else []
+    n_cols = max(1, len(phase_columns))
+
+    def panel_title(key: str, col: int) -> str:
+        if not comparing or not phase_columns:
+            return titles[key] if col == 0 else ""
+        if key == "soc":  # SOC has no phase
+            return titles[key] if col == 0 else ""
+        return f"{titles[key]} · phase {phase_columns[col].upper()}"
+
     n_rows = len(keys)
     fig = make_subplots(
         rows=n_rows,
-        cols=1,
+        cols=n_cols,
         shared_xaxes=True,
         vertical_spacing=0.25 / n_rows,
-        subplot_titles=[titles[key] for key in keys],
+        subplot_titles=[panel_title(key, col) for key in keys for col in range(n_cols)],
     )
+    drawn: set[tuple[int, int]] = set()
     shown_in_legend = set()
+
+    def _legend_key(label: str, series: str) -> tuple[str, str]:
+        """One legend entry per run when comparing, else per phase (or SOC)."""
+        return (label, "run") if comparing else (label, series)
+
     for i, label in enumerate(runs):
         run_color = RUN_COLORS[i % len(RUN_COLORS)]
         for row, key in enumerate(keys, start=1):
@@ -1183,41 +1333,52 @@ def plot_bus_timeseries(
                         x=clock_times(soc["t"], delta_t),
                         y=soc["value"] * 100,
                         mode="lines+markers",
-                        name="SOC",
+                        name="SOC" if not comparing else label,
                         legendgroup=label or "soc",
-                        legendgrouptitle_text=label or None,
-                        showlegend=(label, "soc") not in shown_in_legend,
+                        legendgrouptitle_text=None if comparing else label or None,
+                        showlegend=_legend_key(label, "soc") not in shown_in_legend,
                         line=dict(color=run_color if comparing else "black"),
                     ),
                     row=row,
                     col=1,
                 )
-                shown_in_legend.add((label, "soc"))
+                drawn.add((row, 1))
+                shown_in_legend.add(_legend_key(label, "soc"))
                 continue
             df = sections[label][key]
             for ph in _nonzero_phases(df):
-                if comparing:
-                    line = dict(color=run_color, dash=_PHASE_DASHES[ph])
-                else:
-                    line = dict(color=_PHASE_COLORS[ph])
+                col = phase_columns.index(ph) + 1 if comparing else 1
                 fig.add_trace(
                     go.Scatter(
                         x=clock_times(df["t"], delta_t),
                         y=df[ph],
                         mode="lines+markers",
-                        name=f"Phase {ph.upper()}",
+                        name=label if comparing else f"Phase {ph.upper()}",
                         legendgroup=label or ph,
-                        legendgrouptitle_text=label or None,
-                        showlegend=(label, ph) not in shown_in_legend,
-                        line=line,
+                        legendgrouptitle_text=None if comparing else label or None,
+                        showlegend=_legend_key(label, ph) not in shown_in_legend,
+                        line=dict(color=run_color if comparing else _PHASE_COLORS[ph]),
                     ),
                     row=row,
-                    col=1,
+                    col=col,
                 )
-                shown_in_legend.add((label, ph))
+                drawn.add((row, col))
+                shown_in_legend.add(_legend_key(label, ph))
+
+    for row, key in enumerate(keys, start=1):
+        titled = False
+        for col in range(1, n_cols + 1):
+            if (row, col) not in drawn:  # e.g. a phase this quantity does not have
+                fig.update_xaxes(visible=False, row=row, col=col)
+                fig.update_yaxes(visible=False, row=row, col=col)
+            elif not titled:
+                fig.update_yaxes(title_text=axis_titles[key], row=row, col=col)
+                titled = True
 
     name = _first(_rows_for(first.voltages, "id", bus_id), "name", bus_id)
-    _label_time_axis(fig, delta_t, row=n_rows, col=1)
+    _label_time_axis(fig, delta_t)  # time format everywhere, title on the bottom row
+    for row in range(1, n_rows):
+        fig.update_xaxes(title_text=None, row=row)
     if t is not None and len(_time_steps(first, "voltages")) > 1:
         marker_time = clock_times([t], delta_t)[0]
         fig.add_vline(x=marker_time, line_dash="dot", line_color="gray")
@@ -1804,6 +1965,10 @@ def plot_network(
 
     # --- original static processing (unchanged) ---
     bus_data = _process_bus_data(bus_data, v, phase_list, t)
+    reg_data = getattr(model, "reg_data", None)
+    _separate_regulator_buses(bus_data, model.branch_data, reg_data)
+    reg_taps = result.reg_taps if result is not None else None
+    tap_ratios = result.tap_ratios if result is not None else None
     branch_data = _process_branch_data(
         branch_data,
         bus_data,
@@ -1832,6 +1997,9 @@ def plot_network(
     reverse_flow_markers_trace = _make_reverse_flow_marker_trace(
         branch_data, node_size, show_reactive_power
     )
+    regulator_trace = _make_regulator_trace(
+        bus_data, reg_data, reg_taps, tap_ratios, node_size, t
+    )
     node_trace.text = _make_hover_text(
         branch_data, bus_data, cap_data, gen_data, bat_data
     )
@@ -1844,6 +2012,7 @@ def plot_network(
             reverse_flow_markers_trace,
             bat_trace,
             cap_trace,
+            regulator_trace,
             gen_trace,
             node_trace,
         ]
@@ -1862,6 +2031,7 @@ def plot_network(
         frames = []
         for t_step in animation_times:
             _bd = _process_bus_data(model.bus_data.copy(), v, phase_list, t_step)
+            _separate_regulator_buses(_bd, model.branch_data, reg_data)
             _brd = _process_branch_data(
                 model.branch_data.copy(),
                 _bd,
@@ -1893,10 +2063,13 @@ def plot_network(
             _rfmt = _make_reverse_flow_marker_trace(
                 _brd, node_size, show_reactive_power
             )
+            _rt = _make_regulator_trace(
+                _bd, reg_data, reg_taps, tap_ratios, node_size, t_step
+            )
             _nt.text = _make_hover_text(_brd, _bd, cap_data, _gd, _btd)
             frames.append(
                 go.Frame(
-                    data=[*_ets, _st, _rfmt, _btt, _ct, _gt, _nt],
+                    data=[*_ets, _st, _rfmt, _btt, _ct, _rt, _gt, _nt],
                     name=str(t_step),
                 )
             )
@@ -2050,6 +2223,239 @@ def _get_animation_times(*dfs) -> list:
             except (TypeError, ValueError):
                 pass
     return []
+
+
+REGULATOR_GAP = 0.08  # min distance between a regulator's buses; the plot spans ~2
+MIN_BUS_SPACING = REGULATOR_GAP / 2  # buses moved by a regulator stay this far apart
+COINCIDENT = 1e-6  # buses closer than this are drawn as one point
+
+
+def _neighbor_map(branch_data, from_col, to_col):
+    """``{bus: [adjacent buses]}`` following branches from ``from_col`` to ``to_col``."""
+    neighbors: dict[int, list[int]] = {}
+    for a, b in zip(branch_data[from_col], branch_data[to_col]):
+        neighbors.setdefault(a, []).append(b)
+    return neighbors
+
+
+def _reachable_buses(neighbors, bus_id):
+    """``bus_id`` and every bus reached from it through ``neighbors``."""
+    found, pending = [], [bus_id]
+    while pending:
+        bus = pending.pop()
+        if bus not in found:
+            found.append(bus)
+            pending.extend(neighbors.get(bus, []))
+    return found
+
+
+def _mean_direction(vectors):
+    """Average of the unit vectors of ``vectors`` (nonzero ones), or None."""
+    units = [v / np.hypot(*v) for v in vectors if np.hypot(*v) > 1e-9]
+    return np.mean(units, axis=0) if units else None
+
+
+def _nearest_apart_direction(xy, neighbors, start, origin):
+    """Unit direction from ``origin`` to the closest buses (in hops from ``start``)
+    that are not at ``origin``; None if every bus reached is at ``origin``."""
+    level, seen = [start], {start}
+    while level:
+        direction = _mean_direction([xy.loc[bus].to_numpy() - origin for bus in level])
+        if direction is not None:
+            return direction
+        next_level = []
+        for bus in level:
+            for neighbor in neighbors.get(bus, []):
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    next_level.append(neighbor)
+        level = next_level
+    return None
+
+
+def _regulator_direction(xy, children, parents, fb, tb):
+    """The way to push a regulator's downstream bus away from its source bus.
+
+    In order: the branch's own direction; the direction the feeder continues
+    downstream of the regulator; the direction it was heading when it arrived;
+    away from the nearest unrelated buses. Co-located buses carry no direction,
+    so each step looks further along the feeder.
+    """
+    source, target = xy.loc[fb].to_numpy(), xy.loc[tb].to_numpy()
+    direction = _mean_direction([target - source])
+    if direction is None:
+        direction = _nearest_apart_direction(xy, children, tb, target)
+    if direction is None:
+        behind = _nearest_apart_direction(xy, parents, fb, source)
+        direction = None if behind is None else -behind
+    if direction is None:
+        downstream = _reachable_buses(children, tb)
+        others = xy.drop(index=[*downstream, fb])
+        away = source - others.to_numpy()
+        nearest = np.argsort(np.hypot(away[:, 0], away[:, 1]))[:5]
+        direction = _mean_direction(away[nearest]) if len(others) else None
+    if direction is None or np.hypot(*direction) < 1e-9:
+        return np.array([1.0, 0.0])  # nothing to go by; this should be rare
+    return direction / np.hypot(*direction)
+
+
+def _least_crowded(direction, source, target, others):
+    """``direction``, or its smallest rotation that keeps the regulator icon and
+    the moved bus at least ``REGULATOR_GAP / 2`` from the ``others`` buses.
+    Falls back to the roomiest rotation tried."""
+    if len(others) == 0:
+        return direction
+    best, best_clearance = direction, -1.0
+    distance = float(np.hypot(*(target - source)))
+    for degrees in (0, 30, -30, 60, -60, 90, -90):
+        angle = np.radians(degrees)
+        turn = np.array(
+            [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+        )
+        rotated = turn @ direction
+        moved = target + rotated * (REGULATOR_GAP - distance)
+        icon = (source + moved) / 2
+        clearance = min(np.hypot(*(others - point).T).min() for point in (icon, moved))
+        if clearance >= REGULATOR_GAP / 2 - 1e-9:
+            return rotated
+        if clearance > best_clearance:
+            best, best_clearance = rotated, clearance
+    return best
+
+
+def _push_clear(position, anchor, direction):
+    """``position`` moved forward along ``direction`` until it is ``MIN_BUS_SPACING``
+    from ``anchor`` (not moved if it is already beyond that, ahead of ``anchor``)."""
+    offset = position - anchor
+    along = float(offset @ direction)
+    reach = -along + np.sqrt(max(along**2 - offset @ offset + MIN_BUS_SPACING**2, 0))
+    return position + direction * max(reach, 0.0)
+
+
+def _move_downstream_bus(xy, children, source, tb, shift, direction):
+    """Move ``tb`` by ``shift``, disturbing as few other buses as possible.
+
+    A bus drawn at the same point as the one before it moves with it. Any other
+    downstream bus moves only if it would be left crowding the moved bus or the
+    regulator icon halfway between ``source`` and ``tb``, and then only far
+    enough (along ``direction``) to leave ``MIN_BUS_SPACING``; that can cascade
+    down the feeder.
+    """
+    start = {tb: xy.loc[tb].to_numpy()}
+    xy.loc[tb] = start[tb] + shift
+    icon = (xy.loc[source].to_numpy() + xy.loc[tb].to_numpy()) / 2
+    pending = [tb]
+    while pending:
+        bus = pending.pop()
+        bus_position = xy.loc[bus].to_numpy()
+        crowding = [bus_position, icon] if bus == tb else [bus_position]
+        for child in children.get(bus, []):
+            position = xy.loc[child].to_numpy()
+            if np.hypot(*(position - start[bus])) < COINCIDENT:
+                new_position = position + (bus_position - start[bus])
+            elif any(
+                np.hypot(*(position - point)) < MIN_BUS_SPACING for point in crowding
+            ):
+                new_position = _push_clear(position, bus_position, direction)
+            else:
+                continue
+            start[child] = position
+            xy.loc[child] = new_position
+            pending.append(child)
+
+
+def _separate_regulator_buses(bus_data, branch_data, reg_data):
+    """Make room for the regulator icon on each regulator branch.
+
+    Where a regulator's two buses are closer than ``REGULATOR_GAP`` (usually the
+    same point), the downstream bus moves away from the source bus along the line
+    (see ``_regulator_direction``), turned away from other buses if they crowd
+    the icon. Buses beyond it move only as needed to avoid crowding
+    (see ``_move_downstream_bus``). Changes ``bus_data`` x and y in place.
+    """
+    if reg_data is None or len(reg_data) == 0:
+        return
+    xy = bus_data.set_index("id")[["x", "y"]].astype(float)
+    children = _neighbor_map(branch_data, "fb", "tb")
+    parents = _neighbor_map(branch_data, "tb", "fb")
+    for fb, tb in zip(reg_data.fb, reg_data.tb):
+        distance = float(np.hypot(*(xy.loc[tb].to_numpy() - xy.loc[fb].to_numpy())))
+        if distance >= REGULATOR_GAP:
+            continue
+        direction = _regulator_direction(xy, children, parents, fb, tb)
+        downstream = _reachable_buses(children, tb)
+        others = xy.drop(index=[*downstream, fb]).to_numpy()
+        direction = _least_crowded(
+            direction, xy.loc[fb].to_numpy(), xy.loc[tb].to_numpy(), others
+        )
+        shift = direction * (REGULATOR_GAP - distance)
+        _move_downstream_bus(xy, children, fb, tb, shift, direction)
+    bus_data["x"] = bus_data["id"].map(xy["x"])
+    bus_data["y"] = bus_data["id"].map(xy["y"])
+
+
+def _regulator_row(frame, fb, tb, t):
+    """The row of a regulator tap/ratio table for branch ``fb``-``tb`` at ``t``, or None."""
+    if frame is None or len(frame) == 0:
+        return None
+    at_t = _choose_t(frame, t)
+    match = at_t.loc[(at_t.fb == fb) & (at_t.tb == tb)]
+    return match.iloc[0] if len(match) > 0 else None
+
+
+def _regulator_hover(row, bus_names, reg_taps, tap_ratios, t):
+    """Hover text of one regulator: its tap position (and ratio) on each phase."""
+    taps = _regulator_row(reg_taps, row.fb, row.tb, t)
+    if taps is not None:
+        ratios = _regulator_row(tap_ratios, row.fb, row.tb, t)
+        source = "Tap positions"
+    else:  # no result: show the setting stored in the case
+        taps = pd.Series({ph: getattr(row, f"tap_{ph}", np.nan) for ph in row.phases})
+        ratios = pd.Series(
+            {ph: getattr(row, f"ratio_{ph}", np.nan) for ph in row.phases}
+        )
+        source = "Tap positions (case)"
+    lines = [f"Regulator {bus_names[row.fb]} → {bus_names[row.tb]}", source]
+    for phase in ("a", "b", "c"):
+        tap = taps.get(phase, np.nan)
+        if pd.isna(tap):
+            continue
+        ratio = np.nan if ratios is None else ratios.get(phase, np.nan)
+        suffix = "" if pd.isna(ratio) else f" (ratio {ratio:.4f})"
+        lines.append(f"Phase {phase}: {int(round(tap)):+d}{suffix}")
+    return "<br>".join(lines)
+
+
+def _make_regulator_trace(bus_data, reg_data, reg_taps, tap_ratios, node_size, t):
+    """Icon at the middle of each regulator branch; hover shows its taps."""
+    if reg_data is None or len(reg_data) == 0:
+        return go.Scatter(
+            x=[], y=[], mode="markers", showlegend=False, hoverinfo="skip"
+        )
+    position = bus_data.set_index("id")
+    bus_names = position["name"].to_dict()
+    xs, ys, texts = [], [], []
+    for row in reg_data.itertuples(index=False):
+        xs.append((position.at[row.fb, "x"] + position.at[row.tb, "x"]) / 2)
+        ys.append((position.at[row.fb, "y"] + position.at[row.tb, "y"]) / 2)
+        texts.append(_regulator_hover(row, bus_names, reg_taps, tap_ratios, t))
+    return go.Scatter(
+        x=xs,
+        y=ys,
+        mode="markers",
+        marker=dict(
+            symbol="hexagon",
+            size=node_size * 2,
+            color="#f59e0b",
+            line_width=1,
+            line_color="black",
+        ),
+        text=texts,
+        hovertemplate="%{text}<extra></extra>",
+        hoverlabel=dict(font=dict(family="Monospace")),
+        showlegend=True,
+        name="Regulators",
+    )
 
 
 def _process_bus_data(bus_data, v, phase_list, t):

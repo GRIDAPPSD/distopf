@@ -716,6 +716,7 @@ cim = [
 ]
 dashboard = [
     { name = "dash" },
+    { name = "psutil" },
 ]
 nlp = [
     { name = "cyipopt" },
@@ -755,6 +756,7 @@ requires-dist = [
     { name = "opendssdirect-py", specifier = ">=0.9.4" },
     { name = "pandas", specifier = ">=2.3.3" },
     { name = "plotly", specifier = ">=6.3.0" },
+    { name = "psutil", marker = "extra == 'dashboard'", specifier = ">=5.9" },
     { name = "pyomo", specifier = ">=6.9.4" },
     { name = "pyscipopt", specifier = ">=6.0.0" },
     { name = "rich-click", specifier = ">=1.9.9" },

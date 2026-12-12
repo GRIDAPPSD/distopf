@@ -1,4 +1,4 @@
-"""Pinned runs and their labels for the dashboard's run comparison.
+"""Kept runs and their labels for the dashboard's run comparison.
 
 The comparison itself (table, overlaid tabs, differences from a baseline)
 lives in ``distopf.report`` and ``distopf.utils.results_comparison`` so the
@@ -7,22 +7,29 @@ static report can use it too.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 
 from distopf.api import Case
 from distopf.results import PowerFlowResult
 
-MAX_PINNED = 3
-CURRENT_LABEL = "Current"
+MAX_RUNS = 5  # runs kept at once; the oldest other run is dropped beyond this
+MAX_LEGEND_NAME = 24  # longer run labels show as ``Run N`` in plot legends
 
 
 @dataclass
-class PinnedRun:
-    pin_id: int  # stable id for the remove button
+class Run:
+    """One finished run: what the dashboard needs to show it again."""
+
+    run_id: int  # stable id for the chip's buttons; shown as ``run_id + 1``
     label: str
-    result: PowerFlowResult
+    result: PowerFlowResult  # the result shown for this run (OPF or exact power flow)
+    opf_result: Optional[PowerFlowResult]
+    exact_results: dict[str, PowerFlowResult] = field(default_factory=dict)
+    view: str = "opf"
+    run_info: dict[str, str] = field(default_factory=dict)
+    run_label: str = ""
 
 
 # ---------------------------------------------------------------------------

@@ -557,6 +557,8 @@ class Case:
         Returns
         -------
         PowerFlowResult
+            With ``opf_result`` given, the result's ``opf_result`` attribute
+            keeps it (solve time, status, tables), next to the power flow's own.
 
         Examples
         --------
@@ -569,18 +571,21 @@ class Case:
             from distopf.fbs import FBS, run_fbs_with_opf_setpoints
 
             if opf_result is not None:
-                return self._with_case_name(
-                    run_fbs_with_opf_setpoints(self, opf_result)
+                result = run_fbs_with_opf_setpoints(self, opf_result)
+            else:
+                result = FBS(self).solve(
+                    max_iterations=100, tolerance=1e-6, verbose=False
                 )
-            result = FBS(self).solve(max_iterations=100, tolerance=1e-6, verbose=False)
-            return self._with_case_name(result)
-        if solver == "opendss":
+        elif solver == "opendss":
             from distopf.dss_importer.csv_to_dss_converter import run_opendss
 
-            return self._with_case_name(run_opendss(self, opf_result))
-        raise ValueError(
-            f"Unknown power flow solver {solver!r}; use 'fbs' or 'opendss'"
-        )
+            result = run_opendss(self, opf_result)
+        else:
+            raise ValueError(
+                f"Unknown power flow solver {solver!r}; use 'fbs' or 'opendss'"
+            )
+        result.opf_result = opf_result  # keep the OPF's solver data and tables
+        return self._with_case_name(result)
 
     @record_call
     def run_fbs(

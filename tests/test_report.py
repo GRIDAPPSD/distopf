@@ -72,7 +72,7 @@ def test_voltage_and_flow_tabs_lead_with_distance_profiles(single_step_result):
 
 def test_system_timeseries_slack_power_matches_flows(multi_step_result):
     fig = multi_step_result.plot_system_timeseries()
-    p_trace = next(tr for tr in fig.data if tr.name == "Slack P")
+    p_trace = next(tr for tr in fig.data if tr.name == "Net Active Load")
 
     bus_data = multi_step_result.case.bus_data
     swing = bus_data.loc[bus_data.bus_type == "SWING", "id"]
@@ -85,7 +85,7 @@ def test_system_totals_balance(multi_step_result):
     totals = multi_step_result.system_totals()
     assert len(totals) == 3
     expected_p = totals.slack_p + totals.generation_p + totals.battery_p - totals.load_p
-    np.testing.assert_allclose(totals.loss_p, expected_p)
+    np.testing.assert_allclose(totals.loss_p, expected_p, atol=1e-12)
     expected_q = (
         totals.slack_q
         + totals.generation_q
@@ -93,7 +93,7 @@ def test_system_totals_balance(multi_step_result):
         + totals.battery_q
         - totals.load_q
     )
-    np.testing.assert_allclose(totals.loss_q, expected_q)
+    np.testing.assert_allclose(totals.loss_q, expected_q, atol=1e-12)
     # LinDist is lossless, so injections balance the load.
     np.testing.assert_allclose(totals.loss_p, 0, atol=1e-4)
 
@@ -104,7 +104,7 @@ def test_report_totals_in_kw_when_case_has_s_base(single_step_result):
     assert "<title>DistOPF Report — ieee13</title>" in text
     assert "-0.0<" not in text
     assert "<td>kW</td>" in text and "<td>kvar</td>" in text
-    assert ">Slack bus P</th>" in text
+    assert ">Net Active Load</th>" in text
 
 
 def test_report_totals_in_pu_without_case(single_step_result):
@@ -115,7 +115,7 @@ def test_report_totals_in_pu_without_case(single_step_result):
     )
     assert "<td>p.u.</td>" in text
     assert ">Load P</th>" in text
-    assert "Slack bus P" not in text
+    assert "Net Active Load" not in text
 
 
 def test_schedules_plot_handles_many_columns():

@@ -12,28 +12,53 @@ Structure::
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 from dash import dcc, get_asset_url, html
 
 from distopf import CASES_DIR
 from distopf.api import Case, available_solvers, formulation_wrappers
-from distopf.dashboard.compare import MAX_PINNED, PinnedRun
+from distopf.dashboard.compare import MAX_RUNS, Run
 from distopf.dashboard.units import PER_UNIT, UNIT_OPTIONS
-from distopf.solver_support import WRAPPER_OBJECTIVES, solver_supports
-from distopf.report import comparison_table, summary_rows, totals_table
+from distopf.solver_support import (
+    WRAPPER_OBJECTIVES,
+    formulation_objectives,
+    solver_name as solver_label,
+    solver_supports,
+)
+from distopf.report import (
+    case_one_line,
+    case_summary_rows,
+    comparison_table,
+    key_results,
+    run_rows,
+    solver_rows,
+    status_word,
+    totals_table,
+)
 from distopf.utils.results_comparison import split_by_network
 from distopf.results import PowerFlowResult
 
 # Checkbox values for generator and battery control; "P" and "Q" together mean "PQ".
 CONTROL_OPTIONS = [
-    {"label": "Active power (P)", "value": "P"},
-    {"label": "Reactive power (Q)", "value": "Q"},
+    {"label": "P", "value": "P"},
+    {"label": "Q", "value": "Q"},
 ]
-MI_CONTROL_OPTIONS = [
-    {"label": "Switch capacitors", "value": "capacitors"},
-    {"label": "Control regulators", "value": "regulators"},
-]
+CAPACITOR_CONTROL_OPTIONS = [{"label": "Switching", "value": "capacitors"}]
+REGULATOR_CONTROL_OPTIONS = [{"label": "Tap control", "value": "regulators"}]
+# Backends the dashboard does not offer (docs steer users to Pyomo and CVXPY).
+LEGACY_BACKENDS = ("matrix", "matrix_bess")
+# Display names for dropdown values (the raw names stay the option values).
+FORMULATION_LABELS = {
+    "branchflow": "BranchFlow (exact)",
+    "socp": "BranchFlow SOCP",
+    "sdp": "BranchFlow SDP",
+    "lindist": "LinDistFlow",
+}
+BACKEND_LABELS = {
+    "pyomo": "Pyomo",
+    "cvxpy": "CVXPY",
+}
 PF_SOLVERS = [
     {"label": "FBS (forward-backward sweep)", "value": "fbs"},
     {"label": "OpenDSS", "value": "opendss"},
@@ -41,6 +66,12 @@ PF_SOLVERS = [
 DEFAULT_SOLVER = ""  # let the wrapper pick its own default
 SUMMARY_TAB = "Summary"
 SELECTED_BUS_TAB = "Selected bus"
+SOLVER_LOG_TAB = "Solver log"
+TIMESERIES_TAB = "Timeseries"
+PHASE_VIEWS = [
+    {"label": "Total", "value": "total"},
+    {"label": "Per phase", "value": "phase"},
+]
 # Form fields (id, property) that define the loaded case; editing any marks
 # it stale. The browsed path lives in a Store, the rest are input values.
 CASE_INPUTS = [
@@ -294,21 +325,117 @@ def _modify_card(initial_case: Optional[Case]) -> html.Details:
     )
 
 
-def _control_row(label: str, component_id: str, options, value) -> html.Div:
-    """A named row of control checkboxes."""
+def dashboard_formulations() -> dict[str, list[str]]:
+    """``formulation_wrappers()`` without the legacy matrix backends; formulations
+    only the matrix backends can run are dropped."""
+    allowed = {
+        name: [w for w in wrappers if w not in LEGACY_BACKENDS]
+        for name, wrappers in formulation_wrappers().items()
+    }
+    return {name: wrappers for name, wrappers in allowed.items() if wrappers}
+
+
+def formulation_options() -> list[dict[str, str]]:
+    return [
+        {"label": FORMULATION_LABELS.get(name, name), "value": name}
+        for name in dashboard_formulations()
+    ]
+
+
+def backend_options(backends: list[str]) -> list[dict[str, str]]:
+    return [
+        {"label": BACKEND_LABELS.get(name, name), "value": name} for name in backends
+    ]
+
+
+def control_rows(case: Optional[Case]) -> dict[str, tuple[str, str, list[dict]]]:
+    """Per control row (``gen``, ``bat``, ``cap``, ``reg``): label text with the
+    device count, label class, and checkbox options.
+
+    Rows for device types the case does not have are greyed out and disabled.
+    """
+    rows = {
+        "gen": ("Generators", "gen_data", CONTROL_OPTIONS),
+        "bat": ("Batteries", "bat_data", CONTROL_OPTIONS),
+        "cap": ("Capacitors", "cap_data", CAPACITOR_CONTROL_OPTIONS),
+        "reg": ("Regulators", "reg_data", REGULATOR_CONTROL_OPTIONS),
+    }
+    result = {}
+    for key, (name, attribute, options) in rows.items():
+        count = None if case is None else len(getattr(case, attribute))
+        missing = count == 0
+        text = name if count is None else f"{name} ({count})"
+        result[key] = (
+            text,
+            "control-label disabled" if missing else "control-label",
+            [{**option, "disabled": missing} for option in options],
+        )
+    return result
+
+
+def _section(title: str) -> html.H3:
+    return html.H3(title, className="section-title")
+
+
+def _control_row(
+    key: str,
+    component_id: str,
+    value: list[str],
+    rows: dict[str, tuple[str, str, list[dict]]],
+    badge: bool = False,
+) -> html.Div:
+    """One device row of the controls grid: label with count, checkboxes, MI badge."""
+    text, label_class, options = rows[key]
+    mixed_integer = html.Span(
+        "MI",
+        className="badge",
+        title="Mixed-integer: turns the problem into a MILP or MIQP",
+    )
     return html.Div(
         [
-            html.Span(label, className="control-label"),
+            html.Span(text, id=f"{key}-label", className=label_class),
             dcc.Checklist(
-                id=component_id, options=options, value=value, className="checklist"
+                id=component_id,
+                options=options,
+                value=value,
+                className="checklist control-cells",
             ),
+            mixed_integer if badge else html.Span(),
         ],
         className="control-row",
     )
 
 
-def _run_card() -> html.Section:
-    formulations = formulation_wrappers()
+def _controls_grid(initial_case: Optional[Case]) -> html.Div:
+    rows = control_rows(initial_case)
+    header = html.Div(
+        [
+            html.Span(),
+            html.Div(
+                [
+                    html.Span("P", title="Active power"),
+                    html.Span("Q", title="Reactive power"),
+                ],
+                className="control-cells control-columns",
+            ),
+            html.Span(),
+        ],
+        className="control-row",
+    )
+    return html.Div(
+        [
+            header,
+            _control_row("gen", "gen-control", ["P", "Q"], rows),
+            _control_row("bat", "bat-control", ["P"], rows),
+            _control_row("cap", "cap-control", [], rows, badge=True),
+            _control_row("reg", "reg-control", [], rows, badge=True),
+        ],
+        className="control-group",
+    )
+
+
+def _run_card(initial_case: Optional[Case] = None) -> html.Section:
+    formulations = dashboard_formulations()
     return _card(
         "Run",
         _field(
@@ -327,14 +454,28 @@ def _run_card() -> html.Section:
             id="opf-options",
             className="stack",
             children=[
+                _section("Problem"),
+                html.Div(
+                    _field(
+                        "Objective",
+                        _dropdown(
+                            "objective",
+                            objective_options("pyomo"),
+                            "loss_min",
+                            clearable=False,
+                        ),
+                    ),
+                    id="objective-field",
+                    title=WRAPPER_OBJECTIVES["pyomo"]["loss_min"][0],
+                ),
                 html.Div(
                     [
                         _field(
-                            "Objective",
+                            "Backend",
                             _dropdown(
-                                "objective",
-                                objective_options("pyomo"),
-                                "loss_min",
+                                "wrapper",
+                                backend_options(formulations["lindist"]),
+                                formulations["lindist"][0],
                                 clearable=False,
                             ),
                         ),
@@ -342,17 +483,8 @@ def _run_card() -> html.Section:
                             "Formulation",
                             _dropdown(
                                 "formulation",
-                                list(formulations),
+                                formulation_options(),
                                 "lindist",
-                                clearable=False,
-                            ),
-                        ),
-                        _field(
-                            "Wrapper",
-                            _dropdown(
-                                "wrapper",
-                                formulations["lindist"],
-                                formulations["lindist"][0],
                                 clearable=False,
                             ),
                         ),
@@ -378,49 +510,41 @@ def _run_card() -> html.Section:
                     _dropdown("solver", [], DEFAULT_SOLVER, clearable=False),
                     note_id="solver-note",
                 ),
-                _field(
-                    "Control",
-                    html.Div(
-                        [
-                            _control_row(
-                                "Generators", "gen-control", CONTROL_OPTIONS, ["P", "Q"]
-                            ),
-                            _control_row(
-                                "Batteries", "bat-control", CONTROL_OPTIONS, ["P"]
-                            ),
-                            _control_row(
-                                "Mixed-integer", "mi-controls", MI_CONTROL_OPTIONS, []
-                            ),
-                        ],
-                        className="control-group",
-                    ),
-                ),
+                _section("Controls"),
+                _controls_grid(initial_case),
+                _section("Exact power flow"),
                 dcc.Checklist(
                     id="show-exact",
                     options=[
-                        {"label": "Show exact power flow results", "value": "exact"}
+                        {
+                            "label": "Run exact power flow at OPF setpoints",
+                            "value": "exact",
+                        }
                     ],
                     value=[],
                     className="checklist",
                 ),
-                # Shown while "Show exact power flow results" is checked.
+                # Enabled while "Run exact power flow at OPF setpoints" is checked.
                 html.Div(
                     [
                         _field(
                             "Method",
                             _dropdown(
-                                "exact-method", PF_SOLVERS, "fbs", clearable=False
+                                "exact-method",
+                                PF_SOLVERS,
+                                "fbs",
+                                clearable=False,
+                                disabled=True,
                             ),
                         ),
                         html.P(
-                            "Reruns power flow with the OPF setpoints; change the "
-                            "method any time after a run.",
+                            "The OPF gives setpoints and approximate states; "
+                            "power flow at those setpoints gives the exact result.",
                             className="hint-text",
                         ),
                     ],
                     id="exact-method-field",
-                    className="stack",
-                    style={"display": "none"},
+                    className="stack indent",
                 ),
             ],
         ),
@@ -449,11 +573,13 @@ def line_width_options(result: Optional[PowerFlowResult]) -> list[dict]:
     return options
 
 
-def objective_options(wrapper: str) -> list[dict[str, str]]:
-    """Objective dropdown options the wrapper accepts."""
+def objective_options(
+    wrapper: str, formulation: Optional[str] = "lindist"
+) -> list[dict[str, str]]:
+    """Objective dropdown options the wrapper accepts for the formulation."""
     return [
         {"label": label, "value": name}
-        for name, (label, _) in WRAPPER_OBJECTIVES[wrapper].items()
+        for name, (label, _) in formulation_objectives(wrapper, formulation).items()
     ]
 
 
@@ -486,72 +612,79 @@ def solver_options(wrapper: str, problem: str) -> list[dict]:
         return {"label": label, "value": value}
 
     default = default_solver(wrapper, problem)
-    options = [option(DEFAULT_SOLVER, default, f"Default ({default})")]
-    options += [option(name, name, name) for name in available_solvers(wrapper)]
+    options = [option(DEFAULT_SOLVER, default, f"Default ({solver_label(default)})")]
+    options += [
+        option(name, name, solver_label(name)) for name in available_solvers(wrapper)
+    ]
     return options
 
 
-def _compare_card() -> html.Section:
-    return _card(
-        "Compare",
-        html.P(
-            f"Pin up to {MAX_PINNED} results, then change settings and run again. "
-            "While runs are pinned, every tab compares them with the current one.",
-            className="hint-text",
-        ),
-        dcc.Input(
-            id="pin-label",
-            type="text",
-            placeholder="Label (optional)",
-            className="input",
-        ),
-        html.Div(
-            [
-                html.Button(
-                    "Pin current result",
-                    id="pin-button",
-                    className="button",
-                    disabled=True,
-                ),
-                html.Button(
-                    "Download current",
-                    id="download-current",
-                    className="button",
-                    disabled=True,
-                    title="Save the shown result (tables, metrics, input case) as a zip",
-                ),
-            ],
-            className="grid-2",
-        ),
-        html.Div(id="pinned-list", className="pinned-list"),
-        dcc.Download(id="download"),
-    )
+def run_chips(
+    runs: list[Run],
+    active_id: Optional[int],
+    compared_ids: list[int],
+    display_label: Callable[[Run], str],
+    metric: Callable[[Run], str] = lambda run: "",
+) -> list:
+    """The strip of kept runs above the results.
 
-
-def pinned_list(pinned: list[PinnedRun]) -> list:
-    """One row per pinned run with a remove button."""
-    if not pinned:
-        return [html.Span("Nothing pinned yet.", className="note")]
+    Click a run to show it; tick Compare on the others to show them together
+    with it. Each run can be downloaded or closed.
+    """
+    if not runs:
+        return []
+    chips = []
+    for run in runs:
+        index = run.run_id
+        label = display_label(run)
+        shown = index == active_id
+        parts = [
+            html.Button(
+                [
+                    html.Span(str(index + 1), className="run-number"),
+                    html.Span(label, className="run-text"),
+                    html.Span(metric(run), className="run-metric"),
+                ],
+                id={"type": "run-select", "index": index},
+                className="run-select",
+                title=label,
+            )
+        ]
+        if not shown:
+            parts.append(
+                dcc.Checklist(
+                    id={"type": "run-compare", "index": index},
+                    options=[{"label": "Compare", "value": "compare"}],
+                    value=["compare"] if index in compared_ids else [],
+                    className="run-compare",
+                )
+            )
+        parts += [
+            html.Button(
+                "⤓",
+                id={"type": "run-download", "index": index},
+                className="unpin",
+                title="Download this run as a zip",
+            ),
+            html.Button(
+                "×",
+                id={"type": "run-close", "index": index},
+                className="unpin",
+                title="Forget this run",
+            ),
+        ]
+        classes = ["run-chip"]
+        classes += ["shown"] if shown else []
+        classes += ["compared"] if index in compared_ids else []
+        chips.append(html.Div(parts, className=" ".join(classes)))
     return [
-        html.Div(
-            [
-                html.Span(pin.label, title=pin.label, className="pin-label"),
-                html.Button(
-                    "⤓",
-                    id={"type": "download-pin", "index": pin.pin_id},
-                    className="unpin",
-                    title="Download this result as a zip",
-                ),
-                html.Button(
-                    "×",
-                    id={"type": "unpin", "index": pin.pin_id},
-                    className="unpin",
-                    title="Remove from comparison",
-                ),
-            ],
-            className="pin",
-        )
-        for pin in pinned
+        html.Span(
+            f"Runs (up to {MAX_RUNS})",
+            className="field-label",
+            title="Each run is kept automatically. Click one to show it, or tick "
+            "Compare to show it together with the shown run.",
+        ),
+        *chips,
     ]
 
 
@@ -559,7 +692,28 @@ def _run_footer() -> html.Div:
     """Run button and status, pinned to the bottom of the sidebar."""
     return html.Div(
         [
+            dcc.Input(
+                id="run-name",
+                type="text",
+                placeholder="Run name (optional)",
+                className="input",
+                maxLength=40,
+            ),
+            html.Div(
+                dcc.Checklist(
+                    id="replace-run",
+                    options=[{"label": "Replace shown run", "value": "replace"}],
+                    value=[],
+                    className="checklist",
+                ),
+                title="Put the new result in place of the shown run instead of "
+                "adding another",
+            ),
             html.Button("Run", id="run-button", className="button primary"),
+            # Takes the Run button's place while a run is in progress.
+            html.Button(
+                "Cancel", id="cancel-button", className="button danger", hidden=True
+            ),
             dcc.Loading(html.Div(id="status", className="status"), type="dot"),
         ],
         className="sidebar-footer",
@@ -571,8 +725,7 @@ def sidebar(initial_case: Optional[Case]) -> html.Aside:
         [
             _case_card(initial_case),
             _modify_card(initial_case),
-            _run_card(),
-            _compare_card(),
+            _run_card(initial_case),
             _run_footer(),
         ],
         className="sidebar",
@@ -595,15 +748,6 @@ def _network_card() -> html.Section:
             _field(
                 "Bus",
                 _dropdown("bus-select", [], None, placeholder="Click or search a bus"),
-            ),
-            html.Div(
-                _field(
-                    "Run shown",
-                    _dropdown("network-run", [], None, clearable=False),
-                ),
-                id="network-run-field",
-                className="network-run",
-                style={"display": "none"},
             ),
         ],
         className="toolbar",
@@ -629,9 +773,41 @@ def _results_card() -> html.Section:
     return html.Section(
         [
             html.Div(
-                _segmented("units", UNIT_OPTIONS, PER_UNIT),
+                [
+                    # Shown once an OPF has run: its variables or the exact power flow.
+                    html.Div(
+                        [
+                            html.Span("Showing", className="field-label"),
+                            _segmented(
+                                "result-view",
+                                [
+                                    {"label": "OPF result", "value": "opf"},
+                                    {"label": "Exact PF", "value": "exact"},
+                                ],
+                                "opf",
+                            ),
+                        ],
+                        id="result-view-field",
+                        className="toggle-group",
+                        style={"display": "none"},
+                        title="Switch between the OPF variables and the exact power "
+                        "flow of the OPF setpoints",
+                    ),
+                    # Shown on the Timeseries tab while a single run is shown.
+                    html.Div(
+                        [
+                            html.Span("Power", className="field-label"),
+                            _segmented("phase-view", PHASE_VIEWS, "total"),
+                        ],
+                        id="phase-view-field",
+                        className="toggle-group",
+                        style={"display": "none"},
+                        title="Show active and reactive power in total or per phase",
+                    ),
+                    _segmented("units", UNIT_OPTIONS, PER_UNIT),
+                ],
                 className="units-toggle",
-                title="Show voltages and powers per-unit or in kV, kW and kVAr",
+                title="Show voltages and powers per-unit or in kV, kW and kvar",
             ),
             dcc.Tabs(
                 id="result-tabs",
@@ -651,6 +827,7 @@ def build_layout(initial_case: Optional[Case], initial_version: int) -> html.Div
         children=[
             dcc.Store(id="version", data=initial_version),
             dcc.Store(id="case-dirty", data=False),
+            dcc.Download(id="download"),
             html.Header(
                 [
                     html.Div(
@@ -671,7 +848,16 @@ def build_layout(initial_case: Optional[Case], initial_version: int) -> html.Div
             html.Div(
                 [
                     sidebar(initial_case),
-                    html.Main([_network_card(), _results_card()], className="main"),
+                    html.Main(
+                        [
+                            html.Div(id="run-chips", className="run-chips"),
+                            html.Div(
+                                [_network_card(), _results_card()],
+                                className="main-cards",
+                            ),
+                        ],
+                        className="main",
+                    ),
                 ],
                 className="app-body",
             ),
@@ -685,11 +871,20 @@ def build_layout(initial_case: Optional[Case], initial_version: int) -> html.Div
 
 
 def _table(
-    caption: str, header: list[str], rows: list[list[str]], class_name: str = ""
+    caption: str,
+    header: list[str],
+    rows: list[list[str]],
+    class_name: str = "",
+    muted: tuple[int, ...] = (),
 ) -> html.Table:
+    """Table with a caption; rows whose index is in ``muted`` are greyed out."""
     head = [html.Tr([html.Th(h) for h in header])] if header else []
     body = [
-        html.Tr([html.Th(row[0]), *[html.Td(cell) for cell in row[1:]]]) for row in rows
+        html.Tr(
+            [html.Th(row[0]), *[html.Td(cell) for cell in row[1:]]],
+            className="muted" if i in muted else "",
+        )
+        for i, row in enumerate(rows)
     ]
     return html.Table(
         className=f"summary {class_name}".strip(),
@@ -746,34 +941,100 @@ def schedule_info(case: Optional[Case]) -> list:
     return lines
 
 
-def summary_tables(
+def _rows(pairs: list[tuple[str, str]]) -> list[list[str]]:
+    return [list(pair) for pair in pairs]
+
+
+def _metric_cards(result: PowerFlowResult) -> html.Div:
+    """Row of compact headline cards; unavailable values are left out."""
+    return html.Div(
+        [
+            html.Div(
+                [
+                    html.Span(label, className="metric-label"),
+                    html.Span(value, className="metric-value"),
+                ],
+                className="metric",
+            )
+            for label, value in key_results(result)
+        ],
+        className="metrics",
+    )
+
+
+def _solver_tables(
+    result: Optional[PowerFlowResult], run_info: dict[str, str]
+) -> list[html.Table]:
+    """The OPF card, plus an Exact power flow card when the shown result is an
+    exact power flow run at an OPF's setpoints. ``run_info`` names the OPF's
+    backend, formulation and objective."""
+    if result is None:
+        return [_table("Solver", [], [["Status", "Not run"]])]
+    from_opf = result.opf_result is not None
+    first = result.opf_result if from_opf else result
+    title = "OPF" if first.result_type == "opf" else "Power flow"
+    tables = [_table(title, [], _rows(solver_rows(first, **run_info)))]
+    if from_opf:
+        title = f"Exact power flow ({solver_label(result.solver)})"
+        tables.append(_table(title, [], _rows(solver_rows(result))))
+    return tables
+
+
+def summary_content(
     case: Optional[Case],
     result: Optional[PowerFlowResult],
     units: str = PER_UNIT,
-) -> list[html.Table]:
-    """The report header tables, or basic case facts before a run.
+    run_info: Optional[dict[str, str]] = None,
+) -> html.Div:
+    """The Summary tab: headline cards, Results (left) and Solver (right) columns,
+    and the collapsed case summary.
 
-    ``result`` should already be in the display ``units`` (see
-    ``distopf.dashboard.units``); ``units`` picks the labels and totals.
+    ``result`` is in p.u.; ``units`` decides whether totals show kW/kvar or p.u.
+    ``run_info`` has the OPF's ``backend``, ``formulation`` and ``objective_name``.
     """
     if case is None:
-        return []
+        return html.Div(html.P("Load a case to get started.", className="hint"))
+    per_unit = units == PER_UNIT
+    results: list = [html.H3("Results", className="section-title")]
     if result is None:
-        rows = [
-            ["Case", case.name or "n/a"],
-            ["Buses", str(len(case.bus_data))],
-            ["Branches", str(len(case.branch_data))],
-            ["Step range", step_range(case.start_step, case.n_steps)],
-            ["Status", "Not run"],
+        results.append(_table("Run metrics", [], [["Status", "Not run"]]))
+    else:
+        totals = totals_table(result, per_unit=per_unit)
+        if totals is not None:
+            results.append(
+                _table(
+                    totals.caption,
+                    totals.header,
+                    totals.rows,
+                    "totals",
+                    muted=totals.muted,
+                )
+            )
+        results.append(_table("Run metrics", [], _rows(run_rows(result, per_unit))))
+    solver = [
+        html.H3("Solver", className="section-title"),
+        *_solver_tables(result, run_info or {}),
+    ]
+    case_details = html.Details(
+        [
+            html.Summary(case_one_line(case), className="case-line"),
+            _table("Case summary", [], _rows(case_summary_rows(case, per_unit))),
+        ],
+        className="case-details",
+    )
+    return html.Div(
+        [
+            *([_metric_cards(result)] if result is not None else []),
+            html.Div(
+                [
+                    html.Div(results, className="summary-col"),
+                    html.Div(solver, className="summary-col"),
+                ],
+                className="summary-columns",
+            ),
+            case_details,
         ]
-        return [_table("Case", [], rows)]
-    voltage_unit = "p.u." if units == PER_UNIT else "kV"
-    rows = [list(row) for row in summary_rows(result, voltage_unit)]
-    tables = [_table("Run", [], rows)]
-    totals = totals_table(result, per_unit=units == PER_UNIT)
-    if totals is not None:
-        tables.append(_table(totals.caption, totals.header, totals.rows, "totals"))
-    return tables
+    )
 
 
 def comparison_summary(
@@ -781,8 +1042,11 @@ def comparison_summary(
     current_label: str,
     runs: dict[str, PowerFlowResult],
     baseline: str,
+    abbreviations: Optional[dict[str, str]] = None,
 ) -> list:
-    """Summary tab while runs are pinned: baseline picker, then the table."""
+    """Summary tab while runs are compared: baseline picker, then the table.
+
+    ``abbreviations`` maps a short run name (``Run 2``) to its full label."""
     header, rows = comparison_table(runs, baseline)
     _, skipped = split_by_network(runs, next(iter(runs)))
     content: list = [
@@ -805,6 +1069,10 @@ def comparison_summary(
             _table("Runs compared", header, rows, "totals compare"),
             className="scroll-x",
         ),
+        *[
+            html.P(f"{short}: {full}", className="note")
+            for short, full in (abbreviations or {}).items()
+        ],
         html.P(
             "Totals are means over time steps. Differences are each run minus "
             "the baseline; |ΔV| covers every bus, phase and time step.",
@@ -826,22 +1094,25 @@ def header_status(
     case: Optional[Case],
     result: Optional[PowerFlowResult],
     view_label: Optional[str] = None,
+    run_failure: str = "",
 ) -> tuple[str, str]:
     """``(text, css class)`` for the header chip.
 
     ``view_label`` names an exact power flow view of an OPF result, if shown.
+    ``run_failure`` ("infeasible" or "failed") means the last load/run raised;
+    details are in the Solver log.
     """
     if case is None:
-        return "No case loaded", "chip"
+        return "No case loaded", "chip bad" if run_failure else "chip"
     name = case.name or "case"
+    if run_failure:
+        return f"{name} · run {run_failure}, see {SOLVER_LOG_TAB}", "chip bad"
     if result is None:
         return (
             f"{name} · steps {step_range(case.start_step, case.n_steps)} · not run",
             "chip",
         )
-    kind = result.result_type.upper()
-    if result.result_type == "opf":
-        kind += f" {result.termination_condition or result.solver_status}"
+    kind = f"{result.result_type.upper()} {status_word(result)}"
     parts = [name, view_label or kind]
     if result.objective_value is not None:
         parts.append(f"objective {result.objective_value:.4g}")
