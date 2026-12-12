@@ -70,6 +70,10 @@ class PyomoWrapper(Wrapper):
                 Only add equality constraints (power flow, voltage drop).
             - reg_tap_change_limit : int or None (lindist only)
                 Max tap change per timestep (only if control_regulators=True)
+            - reg_start_tap_limit : int or None (lindist only)
+                Max distance of each regulator's tap at the first timestep from
+                the tap in ``reg_data``: a tap window around the current taps,
+                also for single-step runs (only if control_regulators=True)
             - initialize : str, PowerFlowResult or None (branchflow/socp only)
                 Warm-start strategy: 'fbs' (default) to initialize from an FBS
                 solve of the case, None to skip the warm start, or a
@@ -79,6 +83,12 @@ class PyomoWrapper(Wrapper):
                 current angles are used as-is (all four are required).
             - solver : str, default 'ipopt'
                 Solver to use. 'ipopt' for continuous, 'bonmin'/'couenne' for MINLP.
+            - solver_options : dict, optional
+                Options passed to the solver as-is, using the solver's own names,
+                e.g. {"time_limit": 10, "mip_rel_gap": 0.01} for 'appsi_highs' or
+                {"TimeLimit": 10, "MIPGap": 0.01} for 'gurobi'. A run that stops
+                at the time limit with a feasible solution is accepted with a
+                warning.
             - duals : bool, default False
                 Extract dual variables from constraints.
 
@@ -135,6 +145,7 @@ class PyomoWrapper(Wrapper):
         thermal_constraints = kwargs.pop("thermal_constraints", False)
         equality_only = kwargs.pop("equality_only", False)
         reg_tap_change_limit = kwargs.pop("reg_tap_change_limit", None)
+        reg_start_tap_limit = kwargs.pop("reg_start_tap_limit", None)
 
         rho_v_up = kwargs.pop("rho_v_up", None)
         rho_s_dn = kwargs.pop("rho_s_dn", None)
@@ -160,6 +171,7 @@ class PyomoWrapper(Wrapper):
         battery_weight = kwargs.pop("battery_weight", None)
         soc_weight = kwargs.pop("soc_weight", None)
         solver = kwargs.pop("solver", "ipopt")
+        solver_options = kwargs.pop("solver_options", None)
 
         self.model = create_lindist_model(
             self.case,
@@ -169,6 +181,7 @@ class PyomoWrapper(Wrapper):
             thermal_constraints=thermal_constraints,
             equality_only=equality_only,
             reg_tap_change_limit=reg_tap_change_limit,
+            reg_start_tap_limit=reg_start_tap_limit,
             free_swing_voltage=free_swing_voltage,
             free_boundary_loads=free_boundary_loads,
         )
@@ -214,7 +227,13 @@ class PyomoWrapper(Wrapper):
             pyo.Objective(rule=combined_objective_rule, sense=pyo.minimize),
         )
 
-        self.result = solve(self.model, solver=solver, duals=duals, verbose=verbose)
+        self.result = solve(
+            self.model,
+            solver=solver,
+            duals=duals,
+            verbose=verbose,
+            solver_options=solver_options,
+        )
 
         if raw_result:
             return self.result
@@ -240,6 +259,7 @@ class PyomoWrapper(Wrapper):
         initialize = kwargs.pop("initialize", "fbs")
         direct_initialize = kwargs.pop("direct_initialize", False)
         solver_name = kwargs.pop("solver", "ipopt")
+        solver_options = kwargs.pop("solver_options", None)
         verbose = kwargs.pop("verbose", False)
 
         rho_v_up = kwargs.pop("rho_v_up", None)
@@ -300,7 +320,12 @@ class PyomoWrapper(Wrapper):
             sense=pyo.minimize,
         )
 
-        self.result = solve(self.model, solver=solver_name, verbose=verbose)
+        self.result = solve(
+            self.model,
+            solver=solver_name,
+            verbose=verbose,
+            solver_options=solver_options,
+        )
 
         if raw_result:
             return self.result
