@@ -124,12 +124,18 @@ class CvxModel:
         nonneg: bool = False,
         boolean: bool = False,
         value: Any = None,
+        bounds: Any = None,
     ) -> cp.Variable:
-        """Create ``model.<name>`` with one axis per set and a trailing time axis."""
+        """Create ``model.<name>`` with one axis per set and a trailing time axis.
+
+        ``bounds`` is an optional ``[lower, upper]`` pair of arrays of the variable's shape.
+        """
         shape = tuple(len(axis) for axis in axes)
         if time:
             shape = (*shape, len(self.time_set))
-        variable = cp.Variable(shape, nonneg=nonneg, boolean=boolean, name=name)
+        variable = cp.Variable(
+            shape, nonneg=nonneg, boolean=boolean, bounds=bounds, name=name
+        )
         if value is not None and variable.size:
             variable.value = np.broadcast_to(
                 np.asarray(value, dtype=float), shape

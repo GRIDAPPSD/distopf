@@ -113,6 +113,7 @@ class CvxpyWrapper(PyomoWrapper):
         thermal_constraints = kwargs.pop("thermal_constraints", False)
         equality_only = kwargs.pop("equality_only", False)
         reg_tap_change_limit = kwargs.pop("reg_tap_change_limit", None)
+        reg_start_tap_limit = kwargs.pop("reg_start_tap_limit", None)
 
         rho_v_up = kwargs.pop("rho_v_up", None)
         rho_s_dn = kwargs.pop("rho_s_dn", None)
@@ -167,6 +168,7 @@ class CvxpyWrapper(PyomoWrapper):
             thermal_constraints=thermal_constraints,
             equality_only=equality_only,
             reg_tap_change_limit=reg_tap_change_limit,
+            reg_start_tap_limit=reg_start_tap_limit,
             free_swing_voltage=free_swing_voltage,
             free_boundary_loads=free_boundary_loads,
         )

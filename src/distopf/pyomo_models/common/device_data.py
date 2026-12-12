@@ -66,13 +66,18 @@ def reg_tap_step(row: pd.Series) -> float:
 
 
 def case_num_taps(reg_data: pd.DataFrame) -> int:
-    """Common num_taps of all regulators; mixed values are not supported."""
+    """Largest num_taps of any regulator; the shared tap index set is sized to it.
+
+    Regulators with fewer taps use the central positions of the shared set (the
+    neutral position is ``num_taps // 2`` for all), so all counts must have the
+    same parity.
+    """
     values = {reg_num_taps(row) for _, row in reg_data.iterrows()}
-    if len(values) > 1:
+    if len({value % 2 for value in values}) > 1:
         raise ValueError(
-            f"reg_data num_taps must be the same for all regulators, got {sorted(values)}"
+            f"reg_data num_taps must be all even or all odd, got {sorted(values)}"
         )
-    return values.pop() if values else 32
+    return max(values, default=32)
 
 
 def cell_opt_float(

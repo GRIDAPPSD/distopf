@@ -64,6 +64,21 @@ def validate_reg_data(data: pd.DataFrame, model: Any) -> None:
     finish_validation("reg_data", errors, [], [])
 
 
+def reg_tap_available(model: Any, fb: int, tb: int, phase: str, tap: int) -> bool:
+    """Whether this regulator phase has tap position ``tap`` of the shared tap set."""
+    return abs(tap - model.reg_neutral_tap) <= model.reg_half_taps[fb, tb, phase]
+
+
+def _tap_limit(config: Any, name: str) -> int | None:
+    """Read a tap-change limit option; None if unset, ValueError if not a count."""
+    limit = getattr(config, name, None) if config else None
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return limit
+
+
 def create_regulator_parameters(model: Any, case: Any) -> None:
     """Create regulator ratio parameter components from case data."""
     ratio = {
@@ -72,7 +87,10 @@ def create_regulator_parameters(model: Any, case: Any) -> None:
         for _, row in case.reg_data.iterrows()
         for phase in parse_phases(str(row.phases))
     }
-    model.reg_ratio = pyo.Param(model.reg_phase_set, initialize=ratio, default=1.0)
+    # Per-step state (fixed taps): mutable so a model can be reused across steps.
+    model.reg_ratio = pyo.Param(
+        model.reg_phase_set, initialize=ratio, default=1.0, mutable=True
+    )
 
 
 class RegulatorProvider:
@@ -95,7 +113,7 @@ class RegulatorProvider:
             dimen=3,
         )
         if data.empty:
-            model.reg_ratio = pyo.Param(model.reg_phase_set, default=1.0)
+            model.reg_ratio = pyo.Param(model.reg_phase_set, default=1.0, mutable=True)
         else:
             create_regulator_parameters(model, case)
 
@@ -106,8 +124,26 @@ class RegulatorProvider:
             initialize=1,
         )
         if getattr(model, "reg_mi_enabled", False):
+            # The tap index set is sized to the regulator with the most taps and
+            # all share the neutral position. A regulator with fewer taps only has
+            # the central positions; the rest are fixed to 0 and left out of the
+            # constraints (see reg_tap_available).
             n_taps = case_num_taps(data)
             neutral = n_taps // 2
+            model.reg_neutral_tap = neutral
+            model.reg_half_taps = {
+                (int(row.fb), int(row.tb), phase): reg_num_taps(row) // 2
+                for _, row in data.iterrows()
+                for phase in parse_phases(str(row.phases).strip())
+            }
+            # Tap position each regulator is at before the first time step.
+            model.reg_start_tap = {
+                (int(row.fb), int(row.tb), phase): int(
+                    cell_num(row, f"tap_{phase}", 0)
+                )
+                for _, row in data.iterrows()
+                for phase in parse_phases(str(row.phases).strip())
+            }
             model.tap_set = pyo.RangeSet(0, n_taps)
             ratios = {
                 (int(row.fb), int(row.tb), phase, k): 1.0
@@ -138,6 +174,9 @@ class RegulatorProvider:
                     1 if tap == neutral else 0
                 ),
             )
+            for (fb, tb, phase, tap, _t), u in model.u_reg.items():
+                if not reg_tap_available(model, fb, tb, phase, tap):
+                    u.fix(0)
 
     def active_power_injection(
         self, model: Any, bus: int, phase: str, time: Any
@@ -155,20 +194,15 @@ class RegulatorProvider:
         control = getattr(model, "reg_mi_enabled", False)
         if control:
             add_regulator_tap_sos1_constraints(model)
-            tap_limit = (
-                getattr(config, "reg_tap_change_limit", None) if config else None
-            )
+            tap_limit = _tap_limit(config, "reg_tap_change_limit")
             if tap_limit is not None:
-                if (
-                    isinstance(tap_limit, bool)
-                    or not isinstance(tap_limit, int)
-                    or tap_limit < 0
-                ):
-                    raise ValueError(
-                        "reg_tap_change_limit must be a nonnegative integer"
-                    )
                 add_regulator_tap_change_limit_constraints(
                     model, max_tap_change=tap_limit
+                )
+            start_limit = _tap_limit(config, "reg_start_tap_limit")
+            if start_limit is not None:
+                add_regulator_start_tap_limit_constraints(
+                    model, max_tap_change=start_limit
                 )
         else:
             add_regulator_constraints(model)
@@ -202,14 +236,25 @@ def add_regulator_tap_sos1_constraints(m: LindistModelProtocol) -> None:
     """
 
     def sos1_rule(m: LindistModelProtocol, fb, tb, ph, t):
-        return sum(m.u_reg[fb, tb, ph, k, t] for k in m.tap_set) == 1
+        return (
+            sum(
+                m.u_reg[fb, tb, ph, k, t]
+                for k in m.tap_set
+                if reg_tap_available(m, fb, tb, ph, k)
+            )
+            == 1
+        )
 
     def reg_tap_upper(m: LindistModelProtocol, fb, tb, ph, k, t):
+        if not reg_tap_available(m, fb, tb, ph, k):
+            return pyo.Constraint.Skip
         return m.v2_reg[fb, tb, ph, t] - m.tap_ratio_squared[fb, tb, ph, k] * m.v2[
             fb, ph, t
         ] <= m.reg_big_m * (1 - m.u_reg[fb, tb, ph, k, t])
 
     def reg_tap_lower(m: LindistModelProtocol, fb, tb, ph, k, t):
+        if not reg_tap_available(m, fb, tb, ph, k):
+            return pyo.Constraint.Skip
         return m.v2_reg[fb, tb, ph, t] - m.tap_ratio_squared[fb, tb, ph, k] * m.v2[
             fb, ph, t
         ] >= -m.reg_big_m * (1 - m.u_reg[fb, tb, ph, k, t])
@@ -262,6 +307,31 @@ def add_regulator_tap_change_limit_constraints(
     )
     m.reg_tap_change_lower = pyo.Constraint(
         m.reg_phase_set, m.time_set, rule=tap_change_limit_lower
+    )
+
+
+def add_regulator_start_tap_limit_constraints(
+    m: LindistModelProtocol, max_tap_change: int
+) -> None:
+    """Keep each regulator within ``max_tap_change`` taps of its ``reg_data`` tap.
+
+    The window applies at the first time step, so a single-step model gets a tap
+    window around the current taps. Later steps are limited by
+    ``reg_tap_change_limit``, which this does not replace.
+    """
+    start = pyo.value(m.start_step)
+
+    def tap_change(m: LindistModelProtocol, fb, tb, ph):
+        tap = sum(k * m.u_reg[fb, tb, ph, k, start] for k in m.tap_set)
+        return tap - (m.reg_neutral_tap + m.reg_start_tap[fb, tb, ph])
+
+    m.reg_start_tap_upper = pyo.Constraint(
+        m.reg_phase_set,
+        rule=lambda m, fb, tb, ph: tap_change(m, fb, tb, ph) <= max_tap_change,
+    )
+    m.reg_start_tap_lower = pyo.Constraint(
+        m.reg_phase_set,
+        rule=lambda m, fb, tb, ph: tap_change(m, fb, tb, ph) >= -max_tap_change,
     )
 
 

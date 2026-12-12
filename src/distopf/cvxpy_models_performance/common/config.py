@@ -30,6 +30,7 @@ class ModelConfig:
     sdp_diagonal_relaxation: bool = False
     sdp_test1: bool = False
     reg_tap_change_limit: int | None = None
+    reg_start_tap_limit: int | None = None
     options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod

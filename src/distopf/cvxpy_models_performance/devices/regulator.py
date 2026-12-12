@@ -25,8 +25,10 @@ from distopf.pyomo_models.common.data import parse_phases
 from distopf.pyomo_models.common.device_data import (
     case_num_taps,
     cell_num,
+    reg_num_taps,
     reg_tap_step,
 )
+from distopf.pyomo_models.devices.regulator import _tap_limit, reg_tap_available
 
 
 def create_regulator_parameters(model: Any, case: Any) -> None:
@@ -83,8 +85,43 @@ class RegulatorProvider:
             # 0.9-1.1 ratio range. 10 is valid for any realistic case; a much larger
             # M (1e6 before) only makes the problem worse-scaled.
             model.reg_big_m = 10.0
+            # The tap set is sized to the regulator with the most taps and all share
+            # the neutral position; a regulator with fewer taps only has the central
+            # positions (see reg_tap_available). The others are fixed to 0.
+            model.reg_neutral_tap = neutral
+            model.reg_half_taps = {
+                (int(row.fb), int(row.tb), phase): reg_num_taps(row) // 2
+                for _, row in data.iterrows()
+                for phase in parse_phases(str(row.phases).strip())
+            }
+            # Tap position each regulator is at before the first time step.
+            model.reg_start_tap = np.array(
+                [
+                    int(cell_num(row, f"tap_{phase}", 0))
+                    for _, row in data.iterrows()
+                    for phase in parse_phases(str(row.phases).strip())
+                ]
+            )
+            model.reg_tap_mask = np.array(
+                [
+                    [reg_tap_available(model, fb, tb, ph, k) for k in model.tap_set]
+                    for fb, tb, ph in model.reg_phase_set
+                ],
+                dtype=bool,
+            )
+            n_steps = len(model.time_set)
+            upper = np.broadcast_to(
+                model.reg_tap_mask[:, :, None], (*model.reg_tap_mask.shape, n_steps)
+            ).astype(float)
             model.add_var(
-                "u_reg", model.reg_phase_set, model.tap_set, boolean=True, value=0.0
+                "u_reg",
+                model.reg_phase_set,
+                model.tap_set,
+                boolean=True,
+                value=0.0,
+                bounds=None
+                if model.reg_tap_mask.all()
+                else [np.zeros_like(upper), upper],
             )
             initial = np.zeros(model.u_reg.shape)
             initial[:, neutral, :] = 1.0
@@ -102,18 +139,15 @@ class RegulatorProvider:
         control = getattr(model, "reg_mi_enabled", False)
         if control:
             add_regulator_tap_sos1_constraints(model)
-            tap_limit = config.reg_tap_change_limit
+            tap_limit = _tap_limit(config, "reg_tap_change_limit")
             if tap_limit is not None:
-                if (
-                    isinstance(tap_limit, bool)
-                    or not isinstance(tap_limit, int)
-                    or tap_limit < 0
-                ):
-                    raise ValueError(
-                        "reg_tap_change_limit must be a nonnegative integer"
-                    )
                 add_regulator_tap_change_limit_constraints(
                     model, max_tap_change=tap_limit
+                )
+            start_limit = _tap_limit(config, "reg_start_tap_limit")
+            if start_limit is not None:
+                add_regulator_start_tap_limit_constraints(
+                    model, max_tap_change=start_limit
                 )
         else:
             add_regulator_constraints(model)
@@ -143,15 +177,23 @@ def add_regulator_tap_sos1_constraints(m: CvxModel) -> None:
     keys = list(m.reg_phase_set)
     n_tap = len(m.tap_set)
     v2_from = m.v2[_from_rows(m), :]
-    gap = [
-        m.v2_reg - cp.multiply(column(m.tap_ratio_squared[:, k]), v2_from)
-        for k in range(n_tap)
-    ]
-    upper = [gap[k] <= m.reg_big_m * (1 - m.u_reg[:, k, :]) for k in range(n_tap)]
-    lower = [gap[k] >= -m.reg_big_m * (1 - m.u_reg[:, k, :]) for k in range(n_tap)]
+    upper = []
+    lower = []
+    for k in range(n_tap):
+        # Only regulators that have tap position k (see reg_tap_available).
+        rows = np.flatnonzero(m.reg_tap_mask[:, k])
+        gap = m.v2_reg[rows, :] - cp.multiply(
+            column(m.tap_ratio_squared[rows, k]), v2_from[rows, :]
+        )
+        slack = m.reg_big_m * (1 - m.u_reg[:, k, :][rows, :])
+        upper.append(gap <= slack)
+        lower.append(gap >= -slack)
     add_constraint(m, "reg_tap_upper", upper, keys)
     add_constraint(m, "reg_tap_lower", lower, keys)
-    add_constraint(m, "reg_tap_sos1", cp.sum(m.u_reg, axis=1) == 1, keys)
+    available = m.reg_tap_mask[:, :, None].astype(float)
+    add_constraint(
+        m, "reg_tap_sos1", cp.sum(cp.multiply(available, m.u_reg), axis=1) == 1, keys
+    )
 
 
 def add_regulator_tap_change_limit_constraints(
@@ -170,6 +212,21 @@ def add_regulator_tap_change_limit_constraints(
     change = taps[:, 1:] - taps[:, :-1]
     add_constraint(m, "reg_tap_change_upper", change <= max_tap_change, keys)
     add_constraint(m, "reg_tap_change_lower", change >= -max_tap_change, keys)
+
+
+def add_regulator_start_tap_limit_constraints(m: CvxModel, max_tap_change: int) -> None:
+    """Keep each regulator within ``max_tap_change`` taps of its ``reg_data`` tap.
+
+    The window applies at the first time step only; later steps are limited by
+    ``reg_tap_change_limit``, which this does not replace.
+    """
+    n_tap = len(m.tap_set)
+    first_step = m.u_reg[:, :, 0]
+    taps = cp.sum(cp.multiply(np.arange(n_tap).reshape(1, n_tap), first_step), axis=1)
+    change = taps - (m.reg_neutral_tap + m.reg_start_tap)
+    keys = list(m.reg_phase_set)
+    add_constraint(m, "reg_start_tap_upper", change <= max_tap_change, keys)
+    add_constraint(m, "reg_start_tap_lower", change >= -max_tap_change, keys)
 
 
 __all__ = ["RegulatorProvider", "create_regulator_parameters", "validate_reg_data"]

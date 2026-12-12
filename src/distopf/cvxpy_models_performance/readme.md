@@ -47,6 +47,11 @@ Constraint-name sets and `CvxResult` data frames (`voltages`, `p_flow`, `p_gen`,
 - Build options are the fields of `ModelConfig` (`common/config.py`). Anything
   else passed to the factories is an extension option and is also set as an
   attribute on the model.
+- With `control_regulators=True`, `reg_tap_change_limit` limits tap changes
+  between consecutive time steps (`reg_tap_change_upper/lower`) and
+  `reg_start_tap_limit` limits the first time step to that many taps from the
+  `reg_data` tap (`reg_start_tap_upper/lower`). Both are nonnegative integers or
+  `None`.
 
 ## Variables
 
@@ -62,7 +67,7 @@ Constraint-name sets and `CvxResult` data frames (`voltages`, `p_flow`, `p_gen`,
 | `p_bat`, `q_bat` | batteries | battery port | |
 | `p_charge`, `p_discharge`, `soc` | batteries | battery device | `soc` is a fraction of `energy_capacity` |
 | `v2_reg` | regulators | regulator phase | regulated squared voltage |
-| `u_reg` | regulators (`control_regulators`) | regulator phase, tap | binary tap choice |
+| `u_reg` | regulators (`control_regulators`) | regulator phase, tap | binary tap choice; tap positions a regulator with fewer `num_taps` does not have are fixed to 0 by bounds |
 | `p_mpssd`, `q_mpssd` | mpssd | MPSSD port | |
 | `p_max` | capacity expansion | zone, resource | no time axis |
 | `p_zr` | capacity expansion | zone, resource | |

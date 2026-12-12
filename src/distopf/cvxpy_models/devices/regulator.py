@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import cvxpy as cp
 import pandas as pd
 
 from distopf.cvxpy_models.common.model import (
@@ -30,6 +31,7 @@ from distopf.pyomo_models.common.device_data import (
     reg_num_taps,
     reg_tap_step,
 )
+from distopf.pyomo_models.devices.regulator import _tap_limit, reg_tap_available
 
 
 def validate_reg_data(data: pd.DataFrame, model: Any) -> None:
@@ -114,8 +116,23 @@ class RegulatorProvider:
             initialize=1.0,
         )
         if getattr(model, "reg_mi_enabled", False):
+            # Tap index set sized to the regulator with the most taps; all share
+            # the neutral position. Fewer-tap regulators only have the central
+            # positions (see reg_tap_available); the rest are fixed to 0 below.
             n_taps = case_num_taps(data)
             neutral = n_taps // 2
+            model.reg_neutral_tap = neutral
+            model.reg_half_taps = {
+                (int(row.fb), int(row.tb), phase): reg_num_taps(row) // 2
+                for _, row in data.iterrows()
+                for phase in parse_phases(str(row.phases).strip())
+            }
+            # Tap position each regulator is at before the first time step.
+            model.reg_start_tap = {
+                (int(row.fb), int(row.tb), phase): int(cell_num(row, f"tap_{phase}", 0))
+                for _, row in data.iterrows()
+                for phase in parse_phases(str(row.phases).strip())
+            }
             model.tap_set = IndexSet(range(0, n_taps + 1), dimen=1)
             ratios = {
                 (int(row.fb), int(row.tb), phase, k): 1.0
@@ -140,6 +157,14 @@ class RegulatorProvider:
                     1.0 if tap == neutral else 0.0
                 ),
             )
+            # Pyomo fixes these to 0 (u.fix(0)). A bounds=[0, 0] binary keeps the
+            # key set equal to Pyomo's and makes the tap-change sums see 0. The
+            # value is set so results read 0 even when the variable is unused.
+            for (fb, tb, phase, tap, time), _ in list(model.u_reg.items()):
+                if not reg_tap_available(model, fb, tb, phase, tap):
+                    fixed = cp.Variable(boolean=True, bounds=[0, 0])
+                    fixed.value = 0.0
+                    model.u_reg[fb, tb, phase, tap, time] = fixed
 
     def active_power_injection(
         self, model: Any, bus: int, phase: str, time: Any
@@ -157,20 +182,15 @@ class RegulatorProvider:
         control = getattr(model, "reg_mi_enabled", False)
         if control:
             add_regulator_tap_sos1_constraints(model)
-            tap_limit = (
-                getattr(config, "reg_tap_change_limit", None) if config else None
-            )
+            tap_limit = _tap_limit(config, "reg_tap_change_limit")
             if tap_limit is not None:
-                if (
-                    isinstance(tap_limit, bool)
-                    or not isinstance(tap_limit, int)
-                    or tap_limit < 0
-                ):
-                    raise ValueError(
-                        "reg_tap_change_limit must be a nonnegative integer"
-                    )
                 add_regulator_tap_change_limit_constraints(
                     model, max_tap_change=tap_limit
+                )
+            start_limit = _tap_limit(config, "reg_start_tap_limit")
+            if start_limit is not None:
+                add_regulator_start_tap_limit_constraints(
+                    model, max_tap_change=start_limit
                 )
         else:
             add_regulator_constraints(model)
@@ -182,9 +202,7 @@ def add_regulator_constraints(m: CvxModel) -> None:
     def regulator_rule(m, fb, tb, ph, t):
         return m.v2_reg[fb, tb, ph, t] == m.v2[fb, ph, t] * m.reg_ratio[fb, tb, ph] ** 2
 
-    add_constraint(
-        m, "regulator_ratio", (m.reg_phase_set, m.time_set), regulator_rule
-    )
+    add_constraint(m, "regulator_ratio", (m.reg_phase_set, m.time_set), regulator_rule)
 
 
 def add_regulator_tap_sos1_constraints(m: CvxModel) -> None:
@@ -194,14 +212,25 @@ def add_regulator_tap_sos1_constraints(m: CvxModel) -> None:
     """
 
     def sos1_rule(m, fb, tb, ph, t):
-        return sum(m.u_reg[fb, tb, ph, k, t] for k in m.tap_set) == 1
+        return (
+            sum(
+                m.u_reg[fb, tb, ph, k, t]
+                for k in m.tap_set
+                if reg_tap_available(m, fb, tb, ph, k)
+            )
+            == 1
+        )
 
     def reg_tap_upper(m, fb, tb, ph, k, t):
+        if not reg_tap_available(m, fb, tb, ph, k):
+            return SKIP
         return m.v2_reg[fb, tb, ph, t] - m.tap_ratio_squared[fb, tb, ph, k] * m.v2[
             fb, ph, t
         ] <= m.reg_big_m * (1 - m.u_reg[fb, tb, ph, k, t])
 
     def reg_tap_lower(m, fb, tb, ph, k, t):
+        if not reg_tap_available(m, fb, tb, ph, k):
+            return SKIP
         return m.v2_reg[fb, tb, ph, t] - m.tap_ratio_squared[fb, tb, ph, k] * m.v2[
             fb, ph, t
         ] >= -m.reg_big_m * (1 - m.u_reg[fb, tb, ph, k, t])
@@ -240,6 +269,33 @@ def add_regulator_tap_change_limit_constraints(
     )
     add_constraint(
         m, "reg_tap_change_lower", (m.reg_phase_set, m.time_set), tap_change_limit_lower
+    )
+
+
+def add_regulator_start_tap_limit_constraints(m: CvxModel, max_tap_change: int) -> None:
+    """Keep each regulator within ``max_tap_change`` taps of its ``reg_data`` tap.
+
+    The window applies at the first time step, so a single-step model gets a tap
+    window around the current taps. Later steps are limited by
+    ``reg_tap_change_limit``, which this does not replace.
+    """
+    start = m.start_step
+
+    def tap_change(m, fb, tb, ph):
+        tap = sum(k * m.u_reg[fb, tb, ph, k, start] for k in m.tap_set)
+        return tap - (m.reg_neutral_tap + m.reg_start_tap[fb, tb, ph])
+
+    add_constraint(
+        m,
+        "reg_start_tap_upper",
+        (m.reg_phase_set,),
+        lambda m, fb, tb, ph: tap_change(m, fb, tb, ph) <= max_tap_change,
+    )
+    add_constraint(
+        m,
+        "reg_start_tap_lower",
+        (m.reg_phase_set,),
+        lambda m, fb, tb, ph: tap_change(m, fb, tb, ph) >= -max_tap_change,
     )
 
 

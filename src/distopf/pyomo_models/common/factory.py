@@ -30,6 +30,7 @@ BUILDER_OPTIONS = frozenset(
         "voltage_slacks",
         "thermal_slacks",
         "reg_tap_change_limit",
+        "reg_start_tap_limit",
     }
 )
 
