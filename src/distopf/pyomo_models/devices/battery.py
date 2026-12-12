@@ -45,7 +45,6 @@ Conventions:
 
 from __future__ import annotations
 
-import math
 import warnings
 from typing import Any
 
@@ -56,6 +55,7 @@ import pyomo.environ as pyo  # type: ignore
 from distopf.pyomo_models.common.model_types import ControlVariable
 from distopf.pyomo_models.common.protocol import LindistModelProtocol
 from distopf.pyomo_models.common.data import parse_phases
+from distopf.pyomo_models.common.expr_math import q_range_with_fixed_p
 from distopf.pyomo_models.common.device_data import (
     NetworkContext,
     cell_control,
@@ -80,12 +80,9 @@ _REQUIRED = {"device_name", "bus_name", "phases", "s_max", "energy_capacity"}
 _OCTAGON = tuple(ngon_line_equations(8))
 
 
-def _q_range_with_fixed_p(
-    s_max: float, p: float, lo: float, hi: float
-) -> tuple[float, float]:
-    """Reactive range [lo, hi] narrowed to the rating left by a fixed P."""
-    cap = math.sqrt(max(0.0, s_max**2 - p**2))
-    return max(-cap, lo), min(cap, hi)
+# Reactive range narrowed to the rating left by a fixed P. Works on numbers
+# (validation, CVXPY mirrors) and on expressions of mutable Params (model bounds).
+_q_range_with_fixed_p = q_range_with_fixed_p
 
 
 def _battery_data(model: Any, case: Any) -> pd.DataFrame:
@@ -227,11 +224,20 @@ def create_battery_parameters(model: Any, case: Any) -> None:
             for time in model.time_set:
                 p_data[(*key, time)] = cell_num(row, "p", 0.0) / count
                 q_data[(*key, time)] = cell_num(row, "q", 0.0) / count
+    # Per-step state: mutable so a model can be reused across time steps.
     model.p_bat_nom = pyo.Param(
-        model.bat_phase_set, model.time_set, initialize=p_data, default=0.0
+        model.bat_phase_set,
+        model.time_set,
+        initialize=p_data,
+        default=0.0,
+        mutable=True,
     )
     model.q_bat_nom = pyo.Param(
-        model.bat_phase_set, model.time_set, initialize=q_data, default=0.0
+        model.bat_phase_set,
+        model.time_set,
+        initialize=q_data,
+        default=0.0,
+        mutable=True,
     )
     model.s_bat_rated = pyo.Param(
         model.bat_phase_set, initialize=rating, default=1000.0
@@ -244,7 +250,9 @@ def create_battery_parameters(model: Any, case: Any) -> None:
     model.energy_capacity = pyo.Param(model.bat_set, initialize=energy, default=0)
     model.soc_min = pyo.Param(model.bat_set, initialize=soc_min, default=0)
     model.soc_max = pyo.Param(model.bat_set, initialize=soc_max, default=1)
-    model.start_soc = pyo.Param(model.bat_set, initialize=start_soc, default=0.5)
+    model.start_soc = pyo.Param(
+        model.bat_set, initialize=start_soc, default=0.5, mutable=True
+    )
     model.charge_efficiency = pyo.Param(
         model.bat_set, initialize=charge_eff, default=1.0
     )
@@ -364,20 +372,20 @@ def add_battery_soc_limits(m: LindistModelProtocol) -> None:
 
 
 def add_battery_q_limits(m: LindistModelProtocol) -> None:
-    """Per-phase Q bounds for controlled batteries; in Q mode the fixed P uses part of the rating."""
+    """Per-phase Q bounds for controlled batteries; in Q mode the fixed P uses part of the rating.
+
+    In Q mode the bounds are expressions of the mutable ``p_bat_nom``, so they
+    follow it when a built model is reused with new values.
+    """
 
     def rule(m: LindistModelProtocol, _id, ph, t):
         control = m.bat_control_type[_id]
         if control == ControlVariable.NONE:
             return pyo.Constraint.Skip
-        lo = pyo.value(m.q_bat_min[_id, ph])
-        hi = pyo.value(m.q_bat_max[_id, ph])
+        lo, hi = m.q_bat_min[_id, ph], m.q_bat_max[_id, ph]
         if control == ControlVariable.Q:
             lo, hi = _q_range_with_fixed_p(
-                pyo.value(m.s_bat_rated[_id, ph]),
-                pyo.value(m.p_bat_nom[_id, ph, t]),
-                lo,
-                hi,
+                m.s_bat_rated[_id, ph], m.p_bat_nom[_id, ph, t], lo, hi
             )
         return (lo, m.q_bat[_id, ph, t], hi)
 

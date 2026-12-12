@@ -23,7 +23,7 @@ class LineChargingProvider:
     def create_components(self, model: Any, case: Any, config: Any) -> None:
         # (bus, phase) -> total b/2 of all branch ends attached there
         half_b: dict[tuple[int, str], float] = {}
-        for _, row in case.branch_data.iterrows():
+        for row in case.branch_data.to_dict("records"):
             for phase in _PHASES:
                 b = row.get(f"b_{phase}")
                 if b is None or pd.isna(b) or b == 0:

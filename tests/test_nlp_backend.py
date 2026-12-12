@@ -1,5 +1,6 @@
 """Tests for the nonlinear OPF (NLP/BranchFlow) via PyomoWrapper."""
 
+import pyomo.environ as pyo
 import pytest
 import distopf as opf
 from distopf.distributed.spatial.decompose import decompose
@@ -224,7 +225,7 @@ class TestNlpDecomposedBoundaries:
         assert len(model.swing_bus_set) == 1
         assert len(model.swing_phase_set) == 3
         target_values = {
-            ph: float(model.v_swing[next(iter(model.swing_bus_set)), ph, 0])
+            ph: pyo.value(model.v_swing[next(iter(model.swing_bus_set)), ph, 0])
             for ph in ("a", "b", "c")
         }
         assert target_values == {"a": 0.91, "b": 0.92, "c": 0.93}

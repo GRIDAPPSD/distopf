@@ -67,11 +67,20 @@ def create_load_parameters(model: Any, case: Any) -> None:
                                 multiplier = scheduled
                     values[bus, phase, time] = nominal * multiplier
     finish_validation("bus loads", errors, [], [])
+    # Per-step state: mutable so a model can be reused across time steps.
     model.p_load_nom = pyo.Param(
-        model.bus_phase_set, model.time_set, initialize=p_data, default=0.0
+        model.bus_phase_set,
+        model.time_set,
+        initialize=p_data,
+        default=0.0,
+        mutable=True,
     )
     model.q_load_nom = pyo.Param(
-        model.bus_phase_set, model.time_set, initialize=q_data, default=0.0
+        model.bus_phase_set,
+        model.time_set,
+        initialize=q_data,
+        default=0.0,
+        mutable=True,
     )
     model.cvr_p = pyo.Param(model.bus_phase_set, initialize=cvr_p, default=0.0)
     model.cvr_q = pyo.Param(model.bus_phase_set, initialize=cvr_q, default=0.0)

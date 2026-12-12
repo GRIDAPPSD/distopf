@@ -46,6 +46,7 @@ import pyomo.environ as pyo  # type: ignore
 
 from distopf.pyomo_models.common.registry import DeviceProvider
 from distopf.pyomo_models.common.data import parse_phases
+from distopf.pyomo_models.common.expr_math import expr_min, q_range_with_fixed_p
 from distopf.pyomo_models.common.model_types import ControlVariable
 from distopf.utils.ngon import ngon_line_equations
 from distopf.pyomo_models.common.device_data import (
@@ -162,10 +163,9 @@ def _q_bounds(
     return lo, hi
 
 
-def _q_mode_range(s_max: float, p: float, lo: float, hi: float) -> tuple[float, float]:
-    """Reactive range in Q mode, where fixed P uses part of the rating."""
-    cap = math.sqrt(max(0.0, s_max**2 - p**2))
-    return max(-cap, lo), min(cap, hi)
+# Reactive range in Q mode, where fixed P uses part of the rating. Works on numbers
+# (validation, CVXPY mirrors) and on expressions of mutable Params (model bounds).
+_q_mode_range = q_range_with_fixed_p
 
 
 # --------------------------------------------------------------------------- #
@@ -468,8 +468,13 @@ class GeneratorProvider(DeviceProvider):
         model.gen_q_max = pyo.Param(ports_set, initialize=q_max)
         model.gen_control = pyo.Param(ports_set, initialize=control, within=pyo.Any)
         model.gen_cost = pyo.Param(ports_set, initialize=cost)
-        model.gen_p_available = pyo.Param(ports_set, time_set, initialize=p_available)
-        model.gen_q_setpoint = pyo.Param(ports_set, time_set, initialize=q_setpoint)
+        # Per-step state: mutable so a model can be reused across time steps.
+        model.gen_p_available = pyo.Param(
+            ports_set, time_set, initialize=p_available, mutable=True
+        )
+        model.gen_q_setpoint = pyo.Param(
+            ports_set, time_set, initialize=q_setpoint, mutable=True
+        )
         model.gen_balanced = pyo.Param(
             model.gen_device_set,
             initialize=balanced,
@@ -569,14 +574,18 @@ def add_gen_balanced_constraints(m: Any) -> None:
 
 
 def add_gen_limits(m: Any) -> None:
-    """P and Q bounds for every controlled generator (all modes except NONE)."""
+    """P and Q bounds for every controlled generator (all modes except NONE).
+
+    The bounds are expressions of the mutable ``gen_p_available`` (P upper bound;
+    in Q mode also the reactive range left by the fixed P), so they follow it when
+    a built model is reused with new values.
+    """
 
     def p_rule(m, device, phase, time):
         if m.gen_control[device, phase] == ControlVariable.NONE:
             return pyo.Constraint.Skip
-        upper = min(
-            pyo.value(m.gen_p_available[device, phase, time]),
-            pyo.value(m.gen_s_max[device, phase]),
+        upper = expr_min(
+            m.gen_p_available[device, phase, time], m.gen_s_max[device, phase]
         )
         return (0, m.p_gen[device, phase, time], upper)
 
@@ -584,12 +593,11 @@ def add_gen_limits(m: Any) -> None:
         ctrl = m.gen_control[device, phase]
         if ctrl == ControlVariable.NONE:
             return pyo.Constraint.Skip
-        lo = pyo.value(m.gen_q_min[device, phase])
-        hi = pyo.value(m.gen_q_max[device, phase])
+        lo, hi = m.gen_q_min[device, phase], m.gen_q_max[device, phase]
         if ctrl == ControlVariable.Q:
             lo, hi = _q_mode_range(
-                pyo.value(m.gen_s_max[device, phase]),
-                pyo.value(m.gen_p_available[device, phase, time]),
+                m.gen_s_max[device, phase],
+                m.gen_p_available[device, phase, time],
                 lo,
                 hi,
             )

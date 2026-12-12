@@ -22,7 +22,7 @@ class TransformerShuntProvider:
     def create_components(self, model: Any, case: Any, config: Any) -> None:
         # (bus, phase) -> (g, b) summed over all branches whose from-bus is bus
         shunt: dict[tuple[int, str], tuple[float, float]] = {}
-        for _, row in case.branch_data.iterrows():
+        for row in case.branch_data.to_dict("records"):
             for phase in _PHASES:
                 g = row.get(f"g_sh_{phase}")
                 b = row.get(f"b_sh_{phase}")
