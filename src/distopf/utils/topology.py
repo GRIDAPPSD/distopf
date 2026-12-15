@@ -87,4 +87,55 @@ def find_unconstrained_bus_phases(
     return pd.DataFrame(records, columns=["id", "name", "phase", "incoming_phases"])
 
 
-__all__ = ["find_unconstrained_bus_phases"]
+def is_open(status: object) -> bool:
+    """True for a branch ``status`` of "OPEN" (out of service)."""
+    return str(status).strip().upper() == "OPEN"
+
+
+def closed_branches(branch_data: pd.DataFrame) -> pd.DataFrame:
+    """Branches in service: rows whose ``status`` is not "OPEN"."""
+    if "status" not in branch_data.columns:
+        return branch_data
+    return branch_data.loc[~branch_data["status"].map(is_open)]
+
+
+def require_radial(branch_data: pd.DataFrame) -> None:
+    """Raise ``ValueError`` if the closed branches contain a loop.
+
+    Distribution power flow (FBS, LinDistFlow, BranchFlow) needs a radial
+    network. Branches are added in table order; a branch whose ends are
+    already connected closes a loop and is named in the error, as
+    ``name (from_name -> to_name)``. Branches with ``status == "OPEN"`` are
+    out of service and ignored.
+    """
+    parent: dict = {}
+
+    def root(bus):
+        parent.setdefault(bus, bus)
+        while parent[bus] != bus:
+            parent[bus] = parent[parent[bus]]
+            bus = parent[bus]
+        return bus
+
+    closing = []
+    for row in closed_branches(branch_data).itertuples(index=False):
+        from_root, to_root = root(row.fb), root(row.tb)
+        if from_root == to_root:
+            name = getattr(row, "name", "")
+            closing.append(f"{name} ({row.from_name} -> {row.to_name})")
+        else:
+            parent[from_root] = to_root
+    if closing:
+        raise ValueError(
+            f"branch_data is not a tree: {len(closing)} loop(s), closed by "
+            f"{', '.join(closing)}. Open one branch of each loop (e.g. a normally "
+            "open tie switch that the model defines as closed) with open_lines."
+        )
+
+
+__all__ = [
+    "closed_branches",
+    "find_unconstrained_bus_phases",
+    "is_open",
+    "require_radial",
+]
