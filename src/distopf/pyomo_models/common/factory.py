@@ -10,6 +10,7 @@ from distopf.pyomo_models.devices.capacitor import CapacitorProvider
 from distopf.pyomo_models.devices.generator import GeneratorProvider
 from distopf.pyomo_models.devices.line_charging import LineChargingProvider
 from distopf.pyomo_models.devices.load import LoadProvider
+from distopf.pyomo_models.devices.mccormick_regulator import McCormickRegulatorProvider
 from distopf.pyomo_models.devices.regulator import RegulatorProvider
 from distopf.pyomo_models.devices.transformer_shunt import TransformerShuntProvider
 from distopf.pyomo_models.common.registry import DeviceRegistry
@@ -79,19 +80,34 @@ def create_model(
     return model
 
 
+REG_FORMULATIONS = {"big_m": RegulatorProvider, "mccormick": McCormickRegulatorProvider}
+
+
 def create_lindist_model(
     case: Case,
     control_capacitors: bool = False,
     control_regulators: bool = False,
+    reg_formulation: str = "big_m",
     **kwargs,
 ) -> LindistModelProtocol:
+    """Build a LinDistFlow model.
+
+    ``reg_formulation`` selects the tap-selection constraints used when
+    ``control_regulators=True``: ``"big_m"`` (default) or ``"mccormick"``, which has
+    a tighter relaxation and is usually much faster for MILP solvers.
+    """
+    if reg_formulation not in REG_FORMULATIONS:
+        raise ValueError(
+            f"Unknown reg_formulation {reg_formulation!r}. "
+            f"Valid options: {sorted(REG_FORMULATIONS)}"
+        )
     core = BFMProvider()
     devices = [
         LoadProvider(),
         GeneratorProvider(),
         CapacitorProvider(),
         BatteryProvider(),
-        RegulatorProvider(),
+        REG_FORMULATIONS[reg_formulation](),
         LineChargingProvider(),
         TransformerShuntProvider(),
     ]

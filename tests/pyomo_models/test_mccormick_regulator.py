@@ -1,7 +1,6 @@
-"""The experimental disaggregated ("mccormick") regulator provider matches the big-M one.
+"""The disaggregated ("mccormick") regulator formulation matches the big-M one.
 
-The provider is not wired into ``create_lindist_model``; these tests build the model
-with ``create_model`` and ``McCormickRegulatorProvider`` in the device list.
+Selected with ``reg_formulation="mccormick"`` in ``create_lindist_model`` / ``run_opf``.
 """
 
 import pyomo.environ as pyo
@@ -9,16 +8,7 @@ import pytest
 
 import distopf as opf
 from distopf import pyomo_models
-from distopf.pyomo_models.common.factory import create_model
 from distopf.pyomo_models.common.objectives import substation_power_objective_rule
-from distopf.pyomo_models.devices.battery import BatteryProvider
-from distopf.pyomo_models.devices.capacitor import CapacitorProvider
-from distopf.pyomo_models.devices.generator import GeneratorProvider
-from distopf.pyomo_models.devices.line_charging import LineChargingProvider
-from distopf.pyomo_models.devices.load import LoadProvider
-from distopf.pyomo_models.devices.mccormick_regulator import McCormickRegulatorProvider
-from distopf.pyomo_models.devices.transformer_shunt import TransformerShuntProvider
-from distopf.pyomo_models.network.bfm import BFMProvider
 
 pytestmark = pytest.mark.skipif(
     not pyo.SolverFactory("appsi_highs").available(exception_flag=False),
@@ -27,18 +17,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def create_mccormick_model(case, **options):
-    """LinDist model with the McCormick regulator provider instead of the big-M one."""
-    devices = [
-        LoadProvider(),
-        GeneratorProvider(),
-        CapacitorProvider(),
-        BatteryProvider(),
-        McCormickRegulatorProvider(),
-        LineChargingProvider(),
-        TransformerShuntProvider(),
-    ]
-    return create_model(
-        case=case, core=BFMProvider(), devices=devices, linear=True, **options
+    """LinDist model with the McCormick regulator formulation."""
+    return pyomo_models.create_lindist_model(
+        case, reg_formulation="mccormick", **options
     )
 
 
@@ -120,9 +101,9 @@ def test_voltage_slacks_use_the_unlimited_bounds():
     big_m = pyomo_models.create_lindist_model(
         case, control_regulators=True, voltage_slacks=True
     )
-    mccormick = create_mccormick_model(case,
-        control_regulators=True,
-        voltage_slacks=True)
+    mccormick = create_mccormick_model(
+        case, control_regulators=True, voltage_slacks=True
+    )
     assert solve_lp(mccormick) == pytest.approx(solve_lp(big_m), abs=1e-6)
 
 
@@ -141,9 +122,9 @@ def test_mccormick_replaces_the_big_m_constraints():
 
 def test_tap_change_limit_still_applies():
     case = ieee13_case()
-    model = create_mccormick_model(case,
-        control_regulators=True,
-        reg_tap_change_limit=1)
+    model = create_mccormick_model(
+        case, control_regulators=True, reg_tap_change_limit=1
+    )
     assert hasattr(model, "reg_tap_change_upper")
 
 
@@ -178,3 +159,51 @@ def test_mixed_tap_counts_forced_taps_match_fixed_tap_solution(head_tap):
         if not u.fixed:
             u.fix(1 if k == neutral + taps[fb, tb, ph] else 0)
     assert solve_lp(model) == pytest.approx(expected, rel=1e-9)
+
+
+def test_unknown_reg_formulation_is_rejected():
+    with pytest.raises(ValueError, match="reg_formulation"):
+        pyomo_models.create_lindist_model(
+            ieee13_case(), control_regulators=True, reg_formulation="nope"
+        )
+
+
+def test_run_opf_result_taps_reproduce_the_voltages():
+    """run_opf builds its result tables, and the reported taps give its voltages.
+
+    Many tap sets tie in objective, so the taps are compared through a fixed-tap
+    rerun rather than against the big-M taps.
+    """
+    options = dict(backend="pyomo", solver="appsi_highs")
+    case = ieee13_case()
+    result = case.run_opf(
+        substation_power_objective_rule,
+        control_regulators=True,
+        reg_formulation="mccormick",
+        **options,
+    )
+    assert result.reg_taps is not None
+    fixed = ieee13_case()
+    for row in result.reg_taps.itertuples(index=False):
+        rows = (fixed.reg_data.fb == row.fb) & (fixed.reg_data.tb == row.tb)
+        for ph in "abc":
+            fixed.reg_data.loc[rows, f"tap_{ph}"] = getattr(row, ph)
+    rerun = fixed.run_opf(substation_power_objective_rule, **options)
+    difference = (
+        result.voltages.select_dtypes("number") - rerun.voltages.select_dtypes("number")
+    ).abs()
+    assert difference.max().max() == pytest.approx(0, abs=1e-8)
+
+
+def test_raw_result_has_w_reg_in_tidy_form():
+    case = ieee13_case()
+    raw = case.run_opf(
+        substation_power_objective_rule,
+        control_regulators=True,
+        reg_formulation="mccormick",
+        raw_result=True,
+        backend="pyomo",
+        solver="appsi_highs",
+    )
+    assert {"tap", "value"} <= set(raw.w_reg.columns)
+    assert len(raw.w_reg) == len(raw.u_reg)

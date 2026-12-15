@@ -74,6 +74,10 @@ class PyomoWrapper(Wrapper):
                 Max distance of each regulator's tap at the first timestep from
                 the tap in ``reg_data``: a tap window around the current taps,
                 also for single-step runs (only if control_regulators=True)
+            - reg_formulation : {"big_m", "mccormick"}, default "big_m" (lindist only)
+                Tap-selection constraints when control_regulators=True. "mccormick"
+                has a tighter relaxation and is usually much faster with MILP
+                solvers such as HiGHS.
             - initialize : str, PowerFlowResult or None (branchflow/socp only)
                 Warm-start strategy: 'fbs' (default) to initialize from an FBS
                 solve of the case, None to skip the warm start, or a
@@ -146,6 +150,7 @@ class PyomoWrapper(Wrapper):
         equality_only = kwargs.pop("equality_only", False)
         reg_tap_change_limit = kwargs.pop("reg_tap_change_limit", None)
         reg_start_tap_limit = kwargs.pop("reg_start_tap_limit", None)
+        reg_formulation = kwargs.pop("reg_formulation", "big_m")
 
         rho_v_up = kwargs.pop("rho_v_up", None)
         rho_s_dn = kwargs.pop("rho_s_dn", None)
@@ -177,6 +182,7 @@ class PyomoWrapper(Wrapper):
             self.case,
             control_capacitors=control_capacitors,
             control_regulators=control_regulators,
+            reg_formulation=reg_formulation,
             circular_constraints=circular_constraints,
             thermal_constraints=thermal_constraints,
             equality_only=equality_only,

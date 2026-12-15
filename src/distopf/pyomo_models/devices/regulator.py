@@ -138,9 +138,7 @@ class RegulatorProvider:
             }
             # Tap position each regulator is at before the first time step.
             model.reg_start_tap = {
-                (int(row.fb), int(row.tb), phase): int(
-                    cell_num(row, f"tap_{phase}", 0)
-                )
+                (int(row.fb), int(row.tb), phase): int(cell_num(row, f"tap_{phase}", 0))
                 for _, row in data.iterrows()
                 for phase in parse_phases(str(row.phases).strip())
             }
@@ -193,6 +191,7 @@ class RegulatorProvider:
             return
         control = getattr(model, "reg_mi_enabled", False)
         if control:
+            self.add_tap_voltage_constraints(model)
             add_regulator_tap_sos1_constraints(model)
             tap_limit = _tap_limit(config, "reg_tap_change_limit")
             if tap_limit is not None:
@@ -206,6 +205,10 @@ class RegulatorProvider:
                 )
         else:
             add_regulator_constraints(model)
+
+    def add_tap_voltage_constraints(self, model: Any) -> None:
+        """Link ``v2_reg`` to the selected tap; subclasses may use another formulation."""
+        add_regulator_tap_big_m_constraints(model)
 
 
 # ============ Regulator Constraints (Standard and MI) =================================
@@ -223,27 +226,11 @@ def add_regulator_constraints(m: LindistModelProtocol) -> None:
     m.regulator_ratio = pyo.Constraint(m.reg_phase_set, m.time_set, rule=regulator_rule)
 
 
-def add_regulator_tap_sos1_constraints(m: LindistModelProtocol) -> None:
-    """
-    Add SOS1 (Special Ordered Set Type 1) constraint: exactly one tap position must be selected per regulator.
+def add_regulator_tap_big_m_constraints(m: LindistModelProtocol) -> None:
+    """Big-M link: v2_reg = tap_ratio_squared[k] * v2 when tap k is selected.
 
-    sum_k(u_reg[id, ph, k, t]) == 1 for all (id, ph, t)
-
-    Add Big-M regulator tap selection constraints for NL model.
-
-    Uses Big-M to enforce: v2_reg = tap_ratio^2 * v_i when tap k is selected
     Then: v_j = v2_reg - 2*r*p_ij - 2*x*q_ij
     """
-
-    def sos1_rule(m: LindistModelProtocol, fb, tb, ph, t):
-        return (
-            sum(
-                m.u_reg[fb, tb, ph, k, t]
-                for k in m.tap_set
-                if reg_tap_available(m, fb, tb, ph, k)
-            )
-            == 1
-        )
 
     def reg_tap_upper(m: LindistModelProtocol, fb, tb, ph, k, t):
         if not reg_tap_available(m, fb, tb, ph, k):
@@ -265,6 +252,25 @@ def add_regulator_tap_sos1_constraints(m: LindistModelProtocol) -> None:
     m.reg_tap_lower = pyo.Constraint(
         m.reg_phase_set, m.tap_set, m.time_set, rule=reg_tap_lower
     )
+
+
+def add_regulator_tap_sos1_constraints(m: LindistModelProtocol) -> None:
+    """Exactly one tap position is selected per regulator phase and time step.
+
+    sum_k(u_reg[id, ph, k, t]) == 1 for all (id, ph, t)
+    (named "SOS1"; it is a plain linear equality on the binaries)
+    """
+
+    def sos1_rule(m: LindistModelProtocol, fb, tb, ph, t):
+        return (
+            sum(
+                m.u_reg[fb, tb, ph, k, t]
+                for k in m.tap_set
+                if reg_tap_available(m, fb, tb, ph, k)
+            )
+            == 1
+        )
+
     m.reg_tap_sos1 = pyo.Constraint(m.reg_phase_set, m.time_set, rule=sos1_rule)
 
 

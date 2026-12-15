@@ -179,7 +179,7 @@ def get_values(var: pyo.Var) -> pd.DataFrame:
             columns=[*_ZONE_VARS[var.local_name], "value"],
         )
     df = get_values_tidy(var)
-    if var.name == "u_reg":
+    if var.name in ("u_reg", "w_reg"):  # indexed by tap too: keep the tidy form
         return df
     if df.empty:
         return df

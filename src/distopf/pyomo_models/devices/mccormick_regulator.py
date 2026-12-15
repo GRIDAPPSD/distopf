@@ -1,9 +1,7 @@
-"""EXPERIMENTAL: regulator tap selection with a disaggregated (convex-hull) formulation.
+"""Regulator tap selection with a disaggregated (convex-hull) formulation.
 
-Not wired into ``create_lindist_model`` or ``run_opf``. To try it, put
-``McCormickRegulatorProvider()`` in place of ``RegulatorProvider()`` in the device list
-passed to ``create_model`` (see ``tests/pyomo_models/test_mccormick_regulator.py``).
-It has no CVXPY counterpart.
+Select it with ``reg_formulation="mccormick"`` in ``create_lindist_model`` or
+``run_opf`` (Pyomo backend, LinDist only). It has no CVXPY counterpart.
 
 The existing ``RegulatorProvider`` links ``v2_reg = tap_ratio_squared[k] * v2`` for
 the selected tap with a big-M pair. Its LP relaxation is weak: with fractional
@@ -54,7 +52,9 @@ V2_UPPER_UNLIMITED = 1.5**2
 
 def reg_w_bounds(model: Any, fb: int, ph: str) -> tuple[float, float]:
     """Valid lower and upper bounds on ``v2[fb, ph, t]``; see the module docstring."""
-    if getattr(model, "voltage_slacks", False) or getattr(model, "equality_only", False):
+    if getattr(model, "voltage_slacks", False) or getattr(
+        model, "equality_only", False
+    ):
         return 0.0, V2_UPPER_UNLIMITED
     return pyo.value(model.v_min[fb, ph]) ** 2, pyo.value(model.v_max[fb, ph]) ** 2
 
@@ -77,14 +77,8 @@ class McCormickRegulatorProvider(RegulatorProvider):
             if not reg_tap_available(model, fb, tb, phase, tap):
                 w.fix(0)
 
-    def add_constraints(self, model: Any, config: Any) -> None:
-        super().add_constraints(model, config)
-        if len(model.reg_phase_set) == 0 or not getattr(model, "reg_mi_enabled", False):
-            return
-        # The parent added SOS1, the tap-change limit (if any) and the big-M pair.
-        # Keep the first two, swap the big-M pair for the disaggregated constraints.
-        model.del_component(model.reg_tap_upper)
-        model.del_component(model.reg_tap_lower)
+    def add_tap_voltage_constraints(self, model: Any) -> None:
+        """Replace the big-M pair of the parent with the disaggregated constraints."""
         add_regulator_tap_mccormick_constraints(model)
 
 
